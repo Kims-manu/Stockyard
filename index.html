@@ -71,11 +71,11 @@ input:focus,select:focus{border-color:var(--steel);}
 .unit-chip .u-name{color:var(--textFaint);margin-bottom:1px;}
 .unit-chip .u-val{color:var(--text);font-family:'IBM Plex Mono',monospace;}
 .stock-card-top{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px;}
-.searchbar{position:relative;flex:1;}
+.searchbar{position:relative;flex:1 1 100%;}
 .searchbar input{padding-left:30px;}
 .searchbar svg{position:absolute;left:10px;top:12px;}
-.filter-row{display:flex;gap:8px;margin-bottom:14px;}
-.filter-row select{width:130px;}
+.filter-row{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;}
+.filter-row select{width:auto;flex:1 1 110px;}
 .toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--surface);border-radius:10px;padding:10px 16px;display:flex;align-items:center;gap:8px;z-index:100;box-shadow:0 8px 24px rgba(0,0,0,.4);max-width:90vw;font-size:13px;}
 .toast.green{border:1px solid var(--green);}
 .toast.red{border:1px solid var(--red);}
@@ -219,7 +219,7 @@ function b64url(str){
   let bin = ''; bytes.forEach(b => bin += String.fromCharCode(b));
   return btoa(bin).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 }
-function itemIdOf(shape, size, grade, make){ return 'i_' + b64url(buildKeyClient(shape, size, grade, make)); }
+function itemIdOf(shape, size, grade, make, length){ return 'i_' + b64url(buildKeyClient(shape, size, grade, make, length)); }
 function round2(n){ return Math.round((Number(n)||0)*100)/100; }
 
 function friendlyErr(e){
@@ -383,7 +383,9 @@ function parseTxn(d){
     type: x.type, itemKey: x.itemId, item: x.item || null,
     fromUnit: x.fromUnit || '', toUnit: x.toUnit || '',
     pieces: Number(x.pieces)||0, weight: Number(x.weight)||0,
-    note: x.note || '', user: x.origUser || x.user || ''
+    note: x.note || '', user: x.origUser || x.user || '',
+    cut: x.cut ? {leftItemId: x.leftItemId || '', leftItem: x.leftItem || null, cutLength: Number(x.cutLength)||0,
+                  srcWeight: Number(x.srcWeight)||0, leftWeight: Number(x.leftWeight)||0} : null
   };
 }
 
@@ -396,7 +398,7 @@ function rebuildStock(snap){
       const v = data[k];
       if(!k.startsWith('i_') || !v || typeof v !== 'object') return;
       stock[unitId][k] = {pieces: Number(v.p)||0, weight: round2(v.w)};
-      if(!items[k]) items[k] = {shape: v.shape, size: v.size, grade: v.grade, make: v.make || ''};
+      if(!items[k]) items[k] = {shape: v.shape, size: v.size, grade: v.grade, make: v.make || '', length: Number(v.length) || 0};
     });
   });
   STATE.stock = stock; STATE.items = items;
@@ -415,7 +417,7 @@ function onData(){
 
 /* ---------- writes ---------- */
 function itemFieldValue(item, dp, dw){
-  return {shape:item.shape, size:item.size, grade:item.grade, make:item.make||'',
+  return {shape:item.shape, size:item.size, grade:item.grade, make:item.make||'', length: Number(item.length)||0,
           p: increment((dp||0)+0), w: increment(round2(dw)+0)};
 }
 
@@ -433,7 +435,7 @@ function commitTxn(t){
   else { touch(t.fromUnit, -1); touch(t.toUnit, 1); }
   batch.set(txnRef, {
     ts: serverTimestamp(), type: t.type, itemId: t.itemId,
-    item: {shape:t.item.shape, size:t.item.size, grade:t.item.grade, make:t.item.make||''},
+    item: {shape:t.item.shape, size:t.item.size, grade:t.item.grade, make:t.item.make||'', length: Number(t.item.length)||0},
     fromUnit: t.fromUnit || '', toUnit: t.toUnit || '', pieces, weight, note: t.note || '',
     user: STATE.user.email, userName: STATE.user.name
   });
@@ -468,6 +470,14 @@ function checkNotNegative(t, deltas){
 }
 
 async function editTxn(t, newPieces, newWeight, newNote){
+  if(t.cut){   // a cut is only edited by its note; to change the numbers, delete it and enter the cut again
+    let cn = String(newNote || '').replace(/\s*\[edited by [^\]]*\]\s*$/, '').trim();
+    cn = (cn ? cn + ' ' : '') + '[edited by ' + (STATE.user.name || STATE.user.email) + ']';
+    const nb = writeBatch(db);
+    nb.update(doc(db, 'txns', t.id), {note: cn});
+    await nb.commit();
+    return;
+  }
   const np = Number(newPieces)||0, nw = round2(newWeight);
   const deltas = unitDeltasFor(t, np, nw, 'edit');
   checkNotNegative(t, deltas);
@@ -484,6 +494,7 @@ async function editTxn(t, newPieces, newWeight, newNote){
 }
 
 async function deleteTxn(t){
+  if(t.cut) return deleteCutTxn(t);
   const deltas = unitDeltasFor(t, 0, 0, 'delete');
   checkNotNegative(t, deltas);
   const batch = writeBatch(db);
@@ -492,6 +503,42 @@ async function deleteTxn(t){
     if(d[0] || d[1]) batch.set(doc(db, 'stock', unitId),
       { lastTxn: t.id, [t.itemKey]: {p: increment(d[0]+0), w: increment(d[1]+0)} }, {merge:true});
   });
+  batch.delete(doc(db, 'txns', t.id));
+  await batch.commit();
+}
+
+// A cut is ONE saved step: the piece leaves its line, the leftover joins a shorter line, and the customer's part is logged as an issue.
+function commitCut(c){
+  const txnRef = doc(collection(db, 'txns'));
+  const txnId = txnRef.id;
+  const snap = it => ({shape: it.shape, size: it.size, grade: it.grade, make: it.make || '', length: Number(it.length) || 0});
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'stock', c.unitId), {
+    lastTxn: txnId,
+    [c.srcId]: itemFieldValue(c.srcItem, -c.n, -c.srcWeight),
+    [c.leftId]: itemFieldValue(c.leftItem, c.n, c.leftWeight)
+  }, {merge:true});
+  batch.set(txnRef, {
+    ts: serverTimestamp(), type: 'issue', cut: true,
+    itemId: c.srcId, item: snap(c.srcItem), leftItemId: c.leftId, leftItem: snap(c.leftItem),
+    fromUnit: c.unitId, toUnit: '', pieces: c.n, weight: c.issuedWeight,
+    cutLength: c.cutLength, srcWeight: c.srcWeight, leftWeight: c.leftWeight,
+    note: c.note || '', user: STATE.user.email, userName: STATE.user.name
+  });
+  return batch.commit();
+}
+
+async function deleteCutTxn(t){
+  const unitId = t.fromUnit, c = t.cut, n = t.pieces;
+  const leftCur = stockOf(unitId, c.leftItemId);
+  if(leftCur.pieces < n - 0.001 || leftCur.weight < c.leftWeight - 0.005)
+    throw new Error('The leftover pieces from this cut have already been used or issued, so the cut cannot be undone. Undo the later entries first.');
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'stock', unitId), {
+    lastTxn: t.id,
+    [t.itemKey]: {p: increment(n + 0), w: increment(round2(c.srcWeight) + 0)},
+    [c.leftItemId]: {p: increment(-n + 0), w: increment(-round2(c.leftWeight) + 0)}
+  }, {merge:true});
   batch.delete(doc(db, 'txns', t.id));
   await batch.commit();
 }
@@ -680,6 +727,72 @@ function wireImport(){
   });
 }
 
+/* ---------- export to CSV (opens in Google Sheets / Excel) ---------- */
+function csvCell(v){
+  if(v === null || v === undefined) return '';
+  if(typeof v === 'number') return String(v);
+  let s = String(v);
+  if(/^[=+@]|^-(?!\d)/.test(s)) s = "'" + s;        // stops a note like =SUM(..) running as a formula
+  return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+function downloadCSV(filename, rows){
+  const csv = '\ufeff' + rows.map(r => r.map(csvCell).join(',')).join('\r\n');   // BOM keeps Excel happy
+  const blob = new Blob([csv], {type: 'text/csv;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+const pad2 = n => String(n).padStart(2, '0');
+const dayStamp = d => d.getFullYear() + '-' + pad2(d.getMonth()+1) + '-' + pad2(d.getDate());
+const timeStamp = d => dayStamp(d) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+const unitLabel = id => { const n = unitName(id); return n === '—' ? id : n; };
+
+function exportStockCSV(){
+  const rows = [['Unit', 'Shape', 'Size', 'Grade', 'Make', 'Length (mm)', 'Pieces', 'Weight (kg)']];
+  (STATE.units || []).forEach(u => {
+    const m = STATE.stock[u.id] || {};
+    Object.keys(m).map(id => ({s: m[id], it: STATE.items[id]}))
+      .filter(x => x.it && (x.s.pieces > 0 || x.s.weight > 0))
+      .sort((a, b) => (a.it.shape + a.it.size + a.it.grade + (a.it.make||'') + ' ' + (a.it.length||0)).localeCompare(b.it.shape + b.it.size + b.it.grade + (b.it.make||'') + ' ' + (b.it.length||0), undefined, {numeric: true}))
+      .forEach(x => rows.push([u.name, x.it.shape, x.it.size, x.it.grade, x.it.make || '', x.it.length || '', x.s.pieces, round2(x.s.weight)]));
+  });
+  downloadCSV('stockyard-stock-' + dayStamp(new Date()) + '.csv', rows);
+  return rows.length - 1;
+}
+
+async function exportLogCSV(fromStr, toStr){
+  const snap = await getDocs(query(collection(db, 'txns'), orderBy('ts', 'asc')));
+  let list = snap.docs.map(parseTxn);
+  if(fromStr){ const f = new Date(fromStr + 'T00:00:00'); list = list.filter(t => t.ts >= f.getTime()); }
+  if(toStr){ const e = new Date(toStr + 'T23:59:59.999'); list = list.filter(t => t.ts <= e.getTime()); }
+  const rows = [['Date & time', 'Type', 'From unit', 'To unit', 'Shape', 'Size', 'Grade', 'Make', 'Length (mm)', 'Pieces', 'Weight (kg)', 'Note', 'Entered by', 'Cut length (mm)', 'Leftover length (mm)']];
+  list.forEach(t => {
+    const it = t.item || STATE.items[t.itemKey] || {};
+    rows.push([timeStamp(new Date(t.ts)), t.cut ? 'cut' : t.type, t.fromUnit ? unitLabel(t.fromUnit) : '', t.toUnit ? unitLabel(t.toUnit) : '',
+      it.shape || '', it.size || '', it.grade || '', it.make || '', it.length || '', t.pieces, round2(t.weight), t.note, t.user, t.cut ? t.cut.cutLength : '', (t.cut && t.cut.leftItem) ? (t.cut.leftItem.length || '') : '']);
+  });
+  downloadCSV('stockyard-log-' + dayStamp(new Date()) + '.csv', rows);
+  return list.length;
+}
+
+function wireExport(){
+  document.getElementById('expStock').addEventListener('click', () => {
+    const n = exportStockCSV();
+    showToast('Stock file downloaded (' + n + ' lines)');
+  });
+  document.getElementById('expLog').addEventListener('click', async () => {
+    const btn = document.getElementById('expLog');
+    btn.disabled = true; btn.textContent = 'Preparing…';
+    try{
+      const n = await exportLogCSV(document.getElementById('expFrom').value, document.getElementById('expTo').value);
+      showToast('Log file downloaded (' + n + ' entries)');
+    }catch(e){ showToast(friendlyErr(e), 'red'); }
+    btn.disabled = false; btn.textContent = 'Download log (CSV)';
+  });
+}
+
 /* ---------- render root ---------- */
 function render(){
   const NAV = [
@@ -698,7 +811,7 @@ function render(){
         <div class="brand-icon">${ICONS.hex}</div>
         <div>
           <div class="brand-title">STOCKYARD</div>
-          <div class="brand-sub">BAR &amp; SECTION INVENTORY · BUILD 27-NOV-IMPORT</div>
+          <div class="brand-sub">BAR &amp; SECTION INVENTORY · BUILD 28-NOV-CUT</div>
         </div>
         <div class="whoami"><b>${esc(STATE.user.name||STATE.user.email)}</b><span id="syncBadge" class="sync"></span><br>${STATE.user.role==='admin'?'Admin · all units':'Staff · '+esc(unitName(STATE.user.unitId))} · <button class="linkbtn" id="signOutBtn">Sign out</button></div>
       </div>
@@ -762,14 +875,19 @@ function setLastUnit(kind, unitId){
   try{ localStorage.setItem('stockyard_last_'+kind+'_unit', unitId); }catch(e){ /* ignore */ }
 }
 
-function buildKeyClient(shape, size, grade, make){
+function buildKeyClient(shape, size, grade, make, length){
   const base = (shape + '__' + size).toLowerCase().replace(/\s+/g,' ').trim() + '__' + String(grade).trim().toLowerCase();
   const m = String(make||'').trim().toLowerCase();
-  return m ? (base + '__' + m) : base;
+  const key = m ? (base + '__' + m) : base;
+  const len = normLen(length);
+  return len ? (key + '__~len=' + len) : key;     // length only changes the key when entered, so older stock keeps its ids
 }
+// bar length is always kept in millimetres
+function normLen(v){ const n = parseFloat(String(v == null ? '' : v).replace(/,/g, '')); return n > 0 ? Math.round(n*100)/100 : 0; }
+function fmtLen(n){ return (Math.round(Number(n)*100)/100) + ' mm'; }
 function itemLabel(it){
   if(!it) return 'Unknown item';
-  return it.shape+' '+it.size+' · '+it.grade + (it.make ? ' · '+it.make : '');
+  return it.shape+' '+it.size+' · '+it.grade + (it.make ? ' · '+it.make : '') + (it.length ? ' · L '+fmtLen(it.length) : '');
 }
 
 // Cross-sectional area (mm²) for standard steel density (~7850 kg/m³).
@@ -790,9 +908,9 @@ function calcWeightKg(shape, a, b, lengthM, pieces){
 function parseSizeNums(sizeStr){
   return ((sizeStr||'').match(/[\d.]+/g)||[]).map(Number);
 }
-function ensureLocalItem(shape, size, grade, make){
-  const key = itemIdOf(shape, size, grade, make);
-  if(!STATE.items[key]) STATE.items[key] = {shape, size, grade, make: make||''};
+function ensureLocalItem(shape, size, grade, make, length){
+  const key = itemIdOf(shape, size, grade, make, length);
+  if(!STATE.items[key]) STATE.items[key] = {shape, size, grade, make: make||'', length: normLen(length)};
   return key;
 }
 
@@ -911,8 +1029,10 @@ function viewDashboard(){
 
 function txnRow(t, editable){
   const it = t.item || STATE.items[t.itemKey];
-  const toneMap = {receive:'green', issue:'red', transfer:'amber'};
-  const labelMap = {receive:'RECEIVED', issue:'ISSUED', transfer:'TRANSFER'};
+  const kind = t.cut ? 'cut' : t.type;
+  const toneMap = {receive:'green', issue:'red', transfer:'amber', cut:'amber'};
+  const labelMap = {receive:'RECEIVED', issue:'ISSUED', transfer:'TRANSFER', cut:'CUT'};
+  const cutText = t.cut ? ' · cut ' + fmtLen(t.cut.cutLength) + ' each, leftover ' + (t.cut.leftItem ? fmtLen(t.cut.leftItem.length) : '?') : '';
   const where = t.type==='transfer' ? (unitName(t.fromUnit)+' → '+unitName(t.toUnit)) :
                 t.type==='receive' ? unitName(t.toUnit) : unitName(t.fromUnit);
   const actions = editable ? `<div class="txn-actions">
@@ -921,10 +1041,10 @@ function txnRow(t, editable){
     </div>` : '';
   return `<div class="txn-row">
     <div class="txn-left">
-      <span class="pill pill-${toneMap[t.type]}">${labelMap[t.type]}</span>
+      <span class="pill pill-${toneMap[kind]}">${labelMap[kind]}</span>
       <div>
         <div class="txn-title">${esc(itemLabel(it))}</div>
-        <div class="txn-sub">${esc(where)} · ${fmtTime(t.ts)}${t.user?' · '+esc(t.user.split('@')[0]):''}${t.note?' · '+esc(t.note):''}</div>
+        <div class="txn-sub">${esc(where)}${esc(cutText)} · ${fmtTime(t.ts)}${t.user?' · '+esc(t.user.split('@')[0]):''}${t.note?' · '+esc(t.note):''}</div>
       </div>
     </div>
     <div class="txn-right">
@@ -936,7 +1056,7 @@ function txnRow(t, editable){
 }
 
 /* ---------- Stock ---------- */
-let stockQuery = '', stockShapeFilter = 'All', stockMakeFilter = 'All';
+let stockQuery = '', stockShapeFilter = 'All', stockMakeFilter = 'All', stockLenFilter = 'All';
 function stockCards(){
   const rows = Object.entries(STATE.items||{}).map(([key,it])=>{
     const perUnit = {};
@@ -947,14 +1067,15 @@ function stockCards(){
   })
   .filter(r => stockShapeFilter==='All' || r.it.shape===stockShapeFilter)
   .filter(r => stockMakeFilter==='All' || (r.it.make||'—')===stockMakeFilter)
-  .filter(r => { if(!stockQuery.trim()) return true; const hay=(r.it.shape+' '+r.it.size+' '+r.it.grade+' '+(r.it.make||'')).toLowerCase(); return hay.includes(stockQuery.toLowerCase()); })
+  .filter(r => stockLenFilter==='All' || String(Number(r.it.length)||0)===stockLenFilter)
+  .filter(r => { if(!stockQuery.trim()) return true; const hay=(r.it.shape+' '+r.it.size+' '+r.it.grade+' '+(r.it.make||'')+' '+(r.it.length ? r.it.length+' mm length' : '')).toLowerCase(); return hay.includes(stockQuery.toLowerCase()); })
   .filter(r => r.totalWeight>0.001 || r.totalPieces>0)
   .sort((a,b)=>b.totalWeight-a.totalWeight);
 
   const cards = rows.length ? rows.map(r=>`
     <div class="card tight">
       <div class="stock-card-top">
-        <span class="shape-tag"><span class="shape-icon">${shapeIcon(r.it.shape)}</span><span class="mono" style="font-size:12.5px;">${esc(r.it.size)}</span></span>
+        <span style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span class="shape-tag"><span class="shape-icon">${shapeIcon(r.it.shape)}</span><span class="mono" style="font-size:12.5px;">${esc(r.it.size)}</span></span>${r.it.length ? `<span class="pill pill-steel" style="text-transform:none;font-size:11.5px;">Length ${fmtLen(r.it.length)}</span>` : ''}</span>
         <div style="text-align:right;">
           <div class="mono" style="font-size:13.5px;font-weight:500;">${fmt(r.totalWeight,1)} kg</div>
           <div class="mono" style="font-size:13.5px;font-weight:500;">${fmt(r.totalPieces)} pcs</div>
@@ -973,6 +1094,8 @@ function viewStock(){
   const shapeOpts = SHAPES.map(s=>`<option ${stockShapeFilter===s?'selected':''}>${s}</option>`).join('');
   const makes = Array.from(new Set(Object.values(STATE.items||{}).map(i=>i.make).filter(Boolean)));
   const makeOpts = makes.map(m=>`<option ${stockMakeFilter===m?'selected':''}>${esc(m)}</option>`).join('');
+  const lens = Array.from(new Set(Object.values(STATE.items||{}).map(i=>Number(i.length)||0))).sort((a,b)=>a-b);
+  const lenOpts = lens.map(l=>`<option value="${l}" ${stockLenFilter===String(l)?'selected':''}>${l ? fmtLen(l) : 'No length'}</option>`).join('');
   return `
     <div class="section-title">Stock Position</div>
     <div class="section-sub">Every grade, size, make and shape currently held</div>
@@ -980,6 +1103,7 @@ function viewStock(){
       <div class="searchbar">${ICONS.search}<input id="stockSearch" placeholder="Search size, grade or make…" value="${esc(stockQuery)}"/></div>
       <select id="stockShapeFilter"><option ${stockShapeFilter==='All'?'selected':''}>All</option>${shapeOpts}</select>
       ${makes.length ? `<select id="stockMakeFilter"><option ${stockMakeFilter==='All'?'selected':''}>All</option>${makeOpts}</select>` : ''}
+      ${lens.some(l=>l>0) ? `<select id="stockLenFilter"><option value="All" ${stockLenFilter==='All'?'selected':''}>All lengths</option>${lenOpts}</select>` : ''}
     </div>
     <div id="stockList">${stockCards()}</div>
   `;
@@ -1017,6 +1141,7 @@ function viewEntry(){
     <div class="btn-row">
       <button class="btn ${ENTRY_MODE==='receive'?'btn-amber':'btn-ghost'}" id="modeReceive">Receive</button>
       <button class="btn ${ENTRY_MODE==='issue'?'btn-amber':'btn-ghost'}" id="modeIssue">Issue</button>
+      <button class="btn ${ENTRY_MODE==='cut'?'btn-amber':'btn-ghost'}" id="modeCut">Cut</button>
     </div>
     <div id="entryForm"></div>
   `;
@@ -1051,6 +1176,7 @@ function receiveFormHtml(){
       </div>
       <div class="row">
         <div class="field"><span class="field-label">Pieces</span><input id="rPieces" type="number" min="0" placeholder="0"/></div>
+        <div class="field"><span class="field-label">Length per piece, mm (optional)</span><input id="rLength" type="number" min="0" step="1" placeholder="e.g. 6000"/></div>
       </div>
       <div class="field"><span class="field-label">Weight entry</span>
         <div class="chiprow" id="rWModeChips">
@@ -1130,6 +1256,17 @@ function viewAdmin(){
     <div class="card" id="userListCard"><div class="empty">Loading users…</div></div>
 
     <div class="card">
+      <div style="font-size:12px;color:var(--textDim);font-weight:600;margin-bottom:10px;text-transform:uppercase;letter-spacing:.4px;">Export data (for Google Sheets / Excel)</div>
+      <p class="imp-help">Downloads a file you can open in Google Sheets or Excel, for reports, your accountant, or a backup copy.</p>
+      <button class="btn btn-ghost" id="expStock" style="margin-bottom:16px;">Download current stock (CSV)</button>
+      <div class="row">
+        <div class="field"><span class="field-label">Log from (optional)</span><input id="expFrom" type="date"/></div>
+        <div class="field"><span class="field-label">Log to (optional)</span><input id="expTo" type="date"/></div>
+      </div>
+      <button class="btn btn-ghost" id="expLog">Download log (CSV)</button>
+    </div>
+
+    <div class="card">
       <div style="font-size:12px;color:var(--textDim);font-weight:600;margin-bottom:10px;text-transform:uppercase;letter-spacing:.4px;">Import from old Google Sheet (one time)</div>
       <p class="imp-help">In your old Stockyard Google Sheet, open a tab, click any cell, press <b>Ctrl+A</b> then <b>Ctrl+C</b>, and paste it into the matching box below. Tap <b>Preview</b> to check the totals before anything is saved.</p>
       <div class="field"><span class="field-label">1. Items tab</span><textarea id="impItems" rows="4" placeholder="Paste the Items tab here"></textarea></div>
@@ -1158,6 +1295,7 @@ function wireStock(){
   document.getElementById('stockSearch').addEventListener('input', e=>{ stockQuery=e.target.value; refreshList(); });
   document.getElementById('stockShapeFilter').addEventListener('change', e=>{ stockShapeFilter=e.target.value; refreshList(); });
   document.getElementById('stockMakeFilter')?.addEventListener('change', e=>{ stockMakeFilter=e.target.value; refreshList(); });
+  document.getElementById('stockLenFilter')?.addEventListener('change', e=>{ stockLenFilter=e.target.value; refreshList(); });
 }
 
 function wireTransfer(){
@@ -1216,9 +1354,130 @@ function wireTransfer(){
   });
 }
 
+/* ---------- Cut a length off a piece: the customer's piece is issued, the leftover stays in stock ---------- */
+function cutFormHtml(){
+  const units = STATE.units||[];
+  const canUnits = isAdmin() ? units : units.filter(u=>u.id===STATE.user.unitId);
+  const lastUnit = getLastUnit('cut', canUnits);
+  return `
+    <div class="card">
+      <p class="imp-help">Use this when you cut a length off a longer bar for a customer. The customer's piece is issued, and the leftover piece stays in stock with its new, shorter length.</p>
+      <div class="field"><span class="field-label">Cutting in unit</span>
+        <select id="cUnit">${canUnits.map(u=>`<option value="${u.id}" ${u.id===lastUnit?'selected':''}>${esc(u.name)}</option>`).join('')}</select>
+      </div>
+      <div class="field"><span class="field-label">Piece to cut from</span><select id="cItem"><option value="">Select item…</option></select></div>
+      <div id="cBody"></div>
+      <div class="field"><span class="field-label">Note (optional)</span><input id="cNote" placeholder="e.g. customer / order no."/></div>
+      <button class="btn btn-amber" id="cSubmit" disabled>Cut and issue</button>
+    </div>`;
+}
+
+function wireCut(formEl){
+  formEl.innerHTML = cutFormHtml();
+  const unitSel = document.getElementById('cUnit'), itemSel = document.getElementById('cItem');
+  const body = document.getElementById('cBody'), btn = document.getElementById('cSubmit');
+  let sel = null, kpm = 0;
+
+  function refreshItems(){
+    const avail = availableItems(unitSel.value).filter(a => a.s.pieces > 0);
+    itemSel.innerHTML = '<option value="">Select item…</option>' +
+      avail.map(a=>`<option value="${a.key}">${esc(itemLabel(a.it))} — ${fmt(a.s.pieces)} pcs · ${fmt(a.s.weight,1)} kg</option>`).join('');
+    body.innerHTML = ''; btn.disabled = true; sel = null;
+    itemSel._syncSearchLabel && itemSel._syncSearchLabel();
+  }
+
+  function plan(){
+    if(!sel) return {ok:false, msg:''};
+    const n = Math.round(Number(document.getElementById('cCount').value)||0);
+    const len = Number(document.getElementById('cLen').value)||0;
+    const w = round2(Number(document.getElementById('cW').value)||0);
+    if(n < 1) return {ok:false, msg:'Enter how many pieces you are cutting.'};
+    if(n > sel.s.pieces) return {ok:false, msg:'This line only has ' + fmt(sel.s.pieces) + ' piece(s).'};
+    if(!(len > 0) || !(w > 0)) return {ok:false, msg:'Enter the length (mm) or the weight (kg) you are cutting off each piece.'};
+    const srcLen = Number(sel.it.length) || 0;
+    const pieceW = sel.s.weight / sel.s.pieces;
+    const srcRemoved = n === sel.s.pieces ? round2(sel.s.weight) : round2(n * pieceW);
+    const issued = round2(n * w);
+    const leftTotal = round2(srcRemoved - issued);
+    const leftEach = leftTotal / n;
+    // leftover length: from the recorded length, or (if none recorded) from the balance weight
+    const leftLen = srcLen > 0 ? Math.round((srcLen - len) * 100) / 100 : Math.round(leftEach / kpm * 1000);
+    if((srcLen > 0 && len >= srcLen) || leftTotal <= 0.005 || leftLen <= 0)
+      return {ok:false, msg:'Nothing would be left over. Use Issue instead if the whole piece goes to the customer.'};
+    return {ok:true, n, len, w, srcLen, srcRemoved, issued, leftTotal, leftEach, leftLen};
+  }
+
+  function showPlan(){
+    const p = plan();
+    const el = document.getElementById('cPreview');
+    if(!el) return;
+    if(!p.ok){ el.textContent = p.msg || 'Enter the length or the weight you are cutting off.'; btn.disabled = true; return; }
+    el.innerHTML = 'Customer gets <b>' + p.n + ' × ' + fmtLen(p.len) + '</b> (' + fmt(p.issued, 2) + ' kg).<br>' +
+      'Leftover stays in stock: <b>' + p.n + ' piece(s) of ' + fmtLen(p.leftLen) + '</b>, about ' + fmt(p.leftEach, 2) + ' kg each' +
+      (p.srcLen > 0 ? '.' : ' (length worked out from the balance weight, because this line has no length recorded).');
+    btn.disabled = false;
+  }
+
+  function renderBody(){
+    sel = availableItems(unitSel.value).find(a => a.key === itemSel.value) || null;
+    if(!sel){ body.innerHTML = ''; btn.disabled = true; return; }
+    const nums = parseSizeNums(sel.it.size);
+    kpm = kgPerMeter(sel.it.shape, nums[0], nums[1]);
+    if(!kpm){ body.innerHTML = '<div class="imp-warn">The weight per metre of this size is not known, so a cut cannot be worked out. Use Issue instead.</div>'; btn.disabled = true; return; }
+    const pw = sel.s.weight / sel.s.pieces;
+    body.innerHTML = `
+      <div class="imp-help">This line has <b>${fmt(sel.s.pieces)} pcs</b>, about <b>${fmt(pw,2)} kg</b> each${sel.it.length ? ', each <b>'+fmtLen(sel.it.length)+'</b> long' : ' (length not recorded)'}.</div>
+      <div class="row">
+        <div class="field"><span class="field-label">Pieces to cut (max ${fmt(sel.s.pieces)})</span><input id="cCount" type="number" min="1" max="${sel.s.pieces}" step="1" value="1"/></div>
+        <div class="field"><span class="field-label">Length cut off each, mm</span><input id="cLen" type="number" min="0" step="1" placeholder="e.g. 2000"/></div>
+      </div>
+      <div class="field"><span class="field-label">Weight cut off each, kg</span><input id="cW" type="number" min="0" step="0.01" placeholder="fills in from the length, or type it"/>
+        <span class="field-hint">Type the length and the weight fills in. Or type the weight and the length fills in.</span></div>
+      <div class="imp-warn" id="cPreview" style="background:var(--surface2);color:var(--text);">Enter the length or the weight you are cutting off.</div>`;
+    btn.disabled = true;
+    document.getElementById('cCount').addEventListener('input', showPlan);
+    document.getElementById('cLen').addEventListener('input', ()=>{
+      const len = Number(document.getElementById('cLen').value)||0;
+      document.getElementById('cW').value = len > 0 ? round2(kpm * len / 1000) : '';
+      showPlan();
+    });
+    document.getElementById('cW').addEventListener('input', ()=>{
+      const w = Number(document.getElementById('cW').value)||0;
+      document.getElementById('cLen').value = w > 0 ? Math.round(w / kpm * 1000) : '';
+      showPlan();
+    });
+  }
+
+  unitSel.addEventListener('change', ()=>{ setLastUnit('cut', unitSel.value); refreshItems(); });
+  refreshItems();
+  enhanceSelectWithSearch('cItem', 'Search by shape, size, grade, make or length…');
+  itemSel.addEventListener('change', renderBody);
+
+  btn.addEventListener('click', ()=>{
+    const p = plan();
+    if(!p.ok) return showToast(p.msg || 'Check the cut details', 'red');
+    const unitId = unitSel.value, key = itemSel.value;
+    if(!isAdmin() && unitId !== STATE.user.unitId) return showToast('You can only cut in your own unit', 'red');
+    const srcItem = STATE.items[key];
+    const leftItem = {shape: srcItem.shape, size: srcItem.size, grade: srcItem.grade, make: srcItem.make || '', length: normLen(p.leftLen)};
+    const leftId = itemIdOf(leftItem.shape, leftItem.size, leftItem.grade, leftItem.make, leftItem.length);
+    const note = document.getElementById('cNote').value.trim();
+    // show the result straight away; Firebase confirms it in the background
+    if(!STATE.items[leftId]) STATE.items[leftId] = leftItem;
+    optimisticStockDelta(unitId, key, -p.n, -p.srcRemoved);
+    optimisticStockDelta(unitId, leftId, p.n, p.leftTotal);
+    optimisticTxn({type:'issue', itemKey:key, item:srcItem, fromUnit:unitId, toUnit:'', pieces:p.n, weight:p.issued, note, user: STATE.user.email,
+      cut: {leftItemId:leftId, leftItem, cutLength:p.len, srcWeight:p.srcRemoved, leftWeight:p.leftTotal}});
+    renderTab();
+    afterCommit(commitCut({unitId, srcId:key, srcItem, leftId, leftItem, n:p.n, srcWeight:p.srcRemoved, leftWeight:p.leftTotal,
+      issuedWeight:p.issued, cutLength:p.len, note}), 'Cut recorded. Leftover ' + fmtLen(leftItem.length) + ' is in stock');
+  });
+}
+
 function wireEntry(){
   document.getElementById('modeReceive').addEventListener('click', ()=>{ ENTRY_MODE='receive'; document.getElementById('tabContent').innerHTML = viewEntry(); wireEntry(); });
   document.getElementById('modeIssue').addEventListener('click', ()=>{ ENTRY_MODE='issue'; document.getElementById('tabContent').innerHTML = viewEntry(); wireEntry(); });
+  document.getElementById('modeCut').addEventListener('click', ()=>{ ENTRY_MODE='cut'; document.getElementById('tabContent').innerHTML = viewEntry(); wireEntry(); });
   const formEl = document.getElementById('entryForm');
   if(ENTRY_MODE==='receive'){
     formEl.innerHTML = receiveFormHtml();
@@ -1244,9 +1503,9 @@ function wireEntry(){
       if(wMode!=='auto') return;
       const a = document.getElementById('rSizeA')?.value;
       const b = document.getElementById('rSizeB')?.value;
-      const length = document.getElementById('rLength')?.value;
+      const lengthMm = document.getElementById('rLength')?.value;
       const pieces = document.getElementById('rPieces')?.value;
-      const w = calcWeightKg(shape, a, b, length, pieces);
+      const w = calcWeightKg(shape, a, b, (Number(lengthMm)||0)/1000, pieces);     // calculator works in metres internally
       const wEl = document.getElementById('rWeight');
       if(wEl) wEl.value = w || '';
       const hint = document.getElementById('rWeightHint');
@@ -1256,18 +1515,15 @@ function wireEntry(){
     function renderWeightBlock(){
       document.getElementById('rWeightBlock').innerHTML = wMode==='manual'
         ? `<div class="field"><span class="field-label">Weight (kg)</span><input id="rWeight" type="number" min="0" step="0.1" placeholder="0.0"/></div>`
-        : `<div class="row">
-             <div class="field"><span class="field-label">Length per piece (m)</span><input id="rLength" type="number" min="0" step="0.01" placeholder="e.g. 6"/></div>
-             <div class="field"><span class="field-label">Weight (kg) — editable</span><input id="rWeight" type="number" min="0" step="0.1" placeholder="0.0"/></div>
-           </div>
-           <div class="field-hint" id="rWeightHint" style="margin:-8px 0 14px;">Enter length and pieces above to calculate.</div>`;
+        : `<div class="field"><span class="field-label">Weight (kg), worked out from the length above, editable</span><input id="rWeight" type="number" min="0" step="0.1" placeholder="0.0"/></div>
+           <div class="field-hint" id="rWeightHint" style="margin:-8px 0 14px;">Enter the pieces and the length per piece (mm) above to calculate.</div>`;
       if(wMode==='auto'){
-        document.getElementById('rLength').addEventListener('input', recalcAuto);
         recalcAuto();
       }
     }
     renderWeightBlock();
     document.getElementById('rPieces').addEventListener('input', recalcAuto);
+    document.getElementById('rLength').addEventListener('input', recalcAuto);
     document.querySelectorAll('#rWModeChips .chip').forEach(chip=>{
       chip.addEventListener('click', ()=>{
         wMode = chip.dataset.wmode;
@@ -1292,6 +1548,7 @@ function wireEntry(){
       const sizeB = document.getElementById('rSizeB')?.value;
       const grade = document.getElementById('rGrade').value.trim();
       const make = document.getElementById('rMake').value.trim();
+      const length = normLen(document.getElementById('rLength').value);
       const pieces = Number(document.getElementById('rPieces').value)||0;
       const weight = Number(document.getElementById('rWeight').value)||0;
       const note = document.getElementById('rNote').value.trim();
@@ -1299,16 +1556,19 @@ function wireEntry(){
       const size = twoDim ? (sizeA && sizeB ? sizeA+' x '+sizeB+' mm' : '') : (sizeA ? sizeA+' mm' : '');
       if(!size) return showToast('Enter the size', 'red');
       if(!grade) return showToast('Enter a grade', 'red');
+      if(wMode==='auto' && !length) return showToast('Enter the length per piece (mm), or switch to Manual weight', 'red');
       if(pieces<=0 && weight<=0) return showToast('Enter pieces or weight', 'red');
 
       if(!isAdmin() && unitId !== STATE.user.unitId) return showToast('You can only receive into your own unit', 'red');
-      const key = ensureLocalItem(shape, size, grade, make);
+      const key = ensureLocalItem(shape, size, grade, make, length);
       const item = STATE.items[key];
       optimisticStockDelta(unitId, key, pieces, weight);
       optimisticTxn({type:'receive', itemKey:key, item, toUnit:unitId, pieces, weight, note, user: STATE.user.email});
       renderTab();
       afterCommit(commitTxn({type:'receive', itemId:key, item, toUnit:unitId, pieces, weight, note}), 'Stock received');
     });
+  } else if(ENTRY_MODE==='cut'){
+    wireCut(formEl);
   } else {
     formEl.innerHTML = issueFormHtml();
     const unitSel = document.getElementById('iUnit');
@@ -1328,10 +1588,10 @@ function wireEntry(){
 
     function iRecalcAuto(sel){
       if(iWMode!=='auto') return;
-      const length = document.getElementById('iLength')?.value;
+      const lengthMm = document.getElementById('iLength')?.value;
       const cutCount = document.getElementById('iCutCount')?.value || 1;
       const nums = parseSizeNums(sel.it.size);
-      const w = calcWeightKg(sel.it.shape, nums[0], nums[1], length, cutCount);
+      const w = calcWeightKg(sel.it.shape, nums[0], nums[1], (Number(lengthMm)||0)/1000, cutCount);
       const wEl = document.getElementById('iWeight');
       if(wEl) wEl.value = w || '';
       const hint = document.getElementById('iWeightHint');
@@ -1349,11 +1609,11 @@ function wireEntry(){
         ${iWMode==='manual'
           ? `<div class="field"><span class="field-label">Weight kg (max ${fmt(sel.s.weight,1)})</span><input id="iWeight" type="number" min="0" step="0.1" max="${sel.s.weight}" placeholder="0.0"/></div>`
           : `<div class="row">
-               <div class="field"><span class="field-label">Length cut (m)</span><input id="iLength" type="number" min="0" step="0.01" placeholder="e.g. 2"/></div>
+               <div class="field"><span class="field-label">Length cut (mm)</span><input id="iLength" type="number" min="0" step="1" placeholder="e.g. 2000"/></div>
                <div class="field"><span class="field-label">Number of such cuts</span><input id="iCutCount" type="number" min="1" step="1" value="1"/></div>
              </div>
              <div class="field"><span class="field-label">Weight kg (max ${fmt(sel.s.weight,1)}) — editable</span><input id="iWeight" type="number" min="0" step="0.1" max="${sel.s.weight}" placeholder="0.0"/></div>
-             <div class="field-hint" id="iWeightHint" style="margin:-8px 0 14px;">Cutting a length off a longer bar? Leave Pieces at 0 — only the weight reduces.</div>`
+             <div class="field-hint" id="iWeightHint" style="margin:-8px 0 14px;">Cutting a length off a longer bar? Use the Cut button above so the leftover length is tracked.</div>`
         }`;
       document.querySelectorAll('#iWModeChips .chip').forEach(chip=>{
         chip.addEventListener('click', ()=>{ iWMode = chip.dataset.wmode; renderIWeightBlock(sel); });
@@ -1433,11 +1693,11 @@ function openEditModal(txnId){
     <div class="modal-overlay" id="modalOverlay">
       <div class="modal-card">
         <div class="modal-title">Edit entry</div>
-        <div class="modal-sub">${esc(itemLabel(it))} — ${esc(labelForType(t.type))}</div>
-        <div class="row">
+        <div class="modal-sub">${esc(itemLabel(it))} — ${esc(t.cut ? 'Cut' : labelForType(t.type))}</div>
+        ${t.cut ? '<p class="imp-help">This entry is a cut. To change its lengths or weights, delete it and enter the cut again. You can still change the note.</p>' : `<div class="row">
           <div class="field"><span class="field-label">Pieces</span><input id="mPieces" type="number" min="0" value="${t.pieces}"/></div>
           <div class="field"><span class="field-label">Weight (kg)</span><input id="mWeight" type="number" min="0" step="0.1" value="${t.weight}"/></div>
-        </div>
+        </div>`}
         <div class="field"><span class="field-label">Note</span><input id="mNote" value="${esc(cleanNote)}"/></div>
         <div class="modal-actions">
           <button class="btn btn-ghost" id="mCancel">Cancel</button>
@@ -1448,8 +1708,8 @@ function openEditModal(txnId){
   document.getElementById('mCancel').addEventListener('click', closeModal);
   document.getElementById('modalOverlay').addEventListener('click', e=>{ if(e.target.id==='modalOverlay') closeModal(); });
   document.getElementById('mSave').addEventListener('click', async ()=>{
-    const pieces = Number(document.getElementById('mPieces').value)||0;
-    const weight = Number(document.getElementById('mWeight').value)||0;
+    const pieces = t.cut ? t.pieces : (Number(document.getElementById('mPieces').value)||0);
+    const weight = t.cut ? t.weight : (Number(document.getElementById('mWeight').value)||0);
     const note = document.getElementById('mNote').value.trim();
     if(pieces<=0 && weight<=0) return showToast('Enter pieces or weight', 'red');
     try{
@@ -1491,6 +1751,7 @@ function wireAdmin(){
     }catch(e){ showToast(friendlyErr(e),'red'); }
   });
 
+  wireExport();
   wireImport();
   loadUserList();
 }
