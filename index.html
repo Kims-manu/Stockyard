@@ -51,8 +51,9 @@ input:focus,select:focus{border-color:var(--steel);}
 .pill-amber{background:var(--amberDim);color:var(--amber);}
 .pill-red{background:var(--redDim);color:var(--red);}
 .pill-steel{background:var(--steelDim);color:var(--steel);}
-.shape-tag{display:inline-flex;align-items:center;gap:6px;}
-.shape-icon{width:22px;height:22px;border-radius:5px;background:var(--surface2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;color:var(--steel);flex-shrink:0;}
+.shape-tag{display:inline-flex;align-items:center;gap:10px;}
+.shape-icon svg{width:18px;height:18px;}
+.shape-icon{width:32px;height:32px;border-radius:8px;background:var(--surface2);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;color:var(--steel);flex-shrink:0;}
 .mono{font-family:'IBM Plex Mono',monospace;}
 .txn-row{display:flex;justify-content:space-between;align-items:center;padding:9px 0;border-bottom:1px solid var(--border);}
 .txn-row:last-child{border-bottom:none;}
@@ -67,9 +68,9 @@ input:focus,select:focus{border-color:var(--steel);}
 .chiprow{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;}
 .chip{display:flex;align-items:center;gap:5px;padding:7px 11px;border-radius:7px;border:1px solid var(--border);background:var(--surface2);color:var(--textDim);font-size:12.5px;cursor:pointer;}
 .chip.active{border-color:var(--steel);background:var(--steelDim);color:var(--text);}
-.unit-chip{background:var(--surface2);border-radius:6px;padding:5px 9px;font-size:11.5px;flex:1 1 100px;}
-.unit-chip .u-name{color:var(--textFaint);margin-bottom:1px;}
-.unit-chip .u-val{color:var(--text);font-family:'IBM Plex Mono',monospace;}
+.unit-chip{background:var(--surface2);border-radius:8px;padding:9px 12px;font-size:14px;flex:1 1 130px;}
+.unit-chip .u-name{color:var(--textDim);font-size:13.5px;font-weight:600;margin-bottom:3px;}
+.unit-chip .u-val{color:var(--text);font-family:'IBM Plex Mono',monospace;font-size:16px;font-weight:500;}
 .stock-card-top{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px;}
 .searchbar{position:relative;flex:1 1 100%;}
 .searchbar input{padding-left:30px;}
@@ -116,6 +117,9 @@ input:focus,select:focus{border-color:var(--steel);}
 .sync.ok{color:var(--green);} .sync.pending{color:var(--amber);} .sync.off{color:var(--textFaint);}
 .linkbtn{background:none;border:none;color:var(--steel);font-size:11.5px;cursor:pointer;padding:0;font-family:inherit;text-decoration:underline;}
 .loadmore{margin-top:2px;}
+.cutrow{display:grid;grid-template-columns:.9fr 1.3fr 1.2fr 34px;gap:8px;align-items:end;}
+.cutrow .iconbtn{margin-bottom:14px;height:42px;width:34px;}
+.cutrow .iconbtn:disabled{opacity:.35;cursor:not-allowed;}
 textarea{width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;color:var(--text);font-size:12px;font-family:'IBM Plex Mono',monospace;outline:none;box-sizing:border-box;resize:vertical;}
 textarea:focus{border-color:var(--steel);}
 .imp-help{font-size:12.5px;color:var(--textDim);line-height:1.6;margin:0 0 14px;}
@@ -385,7 +389,11 @@ function parseTxn(d){
     pieces: Number(x.pieces)||0, weight: Number(x.weight)||0,
     note: x.note || '', user: x.origUser || x.user || '',
     cut: x.cut ? {leftItemId: x.leftItemId || '', leftItem: x.leftItem || null, cutLength: Number(x.cutLength)||0,
-                  srcWeight: Number(x.srcWeight)||0, leftWeight: Number(x.leftWeight)||0} : null
+                  srcWeight: Number(x.srcWeight)||0, leftWeight: Number(x.leftWeight)||0,
+                  bars: Number(x.bars) || Number(x.pieces) || 0,
+                  leftPieces: x.leftPieces !== undefined ? (Number(x.leftPieces) || 0) : (Number(x.pieces) || 0),
+                  cuts: Array.isArray(x.cuts) ? x.cuts.map(c => ({n: Number(c.n)||0, len: Number(c.len)||0, w: Number(c.w)||0})) : null,
+                  wasteMm: Number(x.wasteMm)||0, wasteWeight: Number(x.wasteWeight)||0} : null
   };
 }
 
@@ -507,38 +515,40 @@ async function deleteTxn(t){
   await batch.commit();
 }
 
-// A cut is ONE saved step: the piece leaves its line, the leftover joins a shorter line, and the customer's part is logged as an issue.
+// A cut is ONE saved step: the bars leave their line, any leftover joins a shorter line, and the customer's pieces are logged as an issue.
 function commitCut(c){
   const txnRef = doc(collection(db, 'txns'));
   const txnId = txnRef.id;
   const snap = it => ({shape: it.shape, size: it.size, grade: it.grade, make: it.make || '', length: Number(it.length) || 0});
+  const upd = {lastTxn: txnId, [c.srcId]: itemFieldValue(c.srcItem, -c.bars, -c.srcWeight)};
+  if(c.leftId) upd[c.leftId] = itemFieldValue(c.leftItem, c.bars, c.leftWeight);
   const batch = writeBatch(db);
-  batch.set(doc(db, 'stock', c.unitId), {
-    lastTxn: txnId,
-    [c.srcId]: itemFieldValue(c.srcItem, -c.n, -c.srcWeight),
-    [c.leftId]: itemFieldValue(c.leftItem, c.n, c.leftWeight)
-  }, {merge:true});
+  batch.set(doc(db, 'stock', c.unitId), upd, {merge:true});
   batch.set(txnRef, {
     ts: serverTimestamp(), type: 'issue', cut: true,
-    itemId: c.srcId, item: snap(c.srcItem), leftItemId: c.leftId, leftItem: snap(c.leftItem),
-    fromUnit: c.unitId, toUnit: '', pieces: c.n, weight: c.issuedWeight,
-    cutLength: c.cutLength, srcWeight: c.srcWeight, leftWeight: c.leftWeight,
+    itemId: c.srcId, item: snap(c.srcItem),
+    leftItemId: c.leftId || '', leftItem: c.leftItem ? snap(c.leftItem) : null,
+    fromUnit: c.unitId, toUnit: '', pieces: c.issuedPieces, weight: c.issuedWeight,
+    bars: c.bars, cuts: c.cuts, wasteMm: c.wasteMm, wasteWeight: c.wasteWeight,
+    cutLength: c.cuts.length === 1 ? c.cuts[0].len : 0,
+    srcWeight: c.srcWeight, leftPieces: c.leftId ? c.bars : 0, leftWeight: c.leftId ? c.leftWeight : 0,
     note: c.note || '', user: STATE.user.email, userName: STATE.user.name
   });
   return batch.commit();
 }
 
 async function deleteCutTxn(t){
-  const unitId = t.fromUnit, c = t.cut, n = t.pieces;
-  const leftCur = stockOf(unitId, c.leftItemId);
-  if(leftCur.pieces < n - 0.001 || leftCur.weight < c.leftWeight - 0.005)
-    throw new Error('The leftover pieces from this cut have already been used or issued, so the cut cannot be undone. Undo the later entries first.');
+  const unitId = t.fromUnit, c = t.cut;
+  const hasLeft = !!c.leftItemId && c.leftPieces > 0;
+  if(hasLeft){
+    const leftCur = stockOf(unitId, c.leftItemId);
+    if(leftCur.pieces < c.leftPieces - 0.001 || leftCur.weight < c.leftWeight - 0.005)
+      throw new Error('The leftover pieces from this cut have already been used or issued, so the cut cannot be undone. Undo the later entries first.');
+  }
+  const upd = {lastTxn: t.id, [t.itemKey]: {p: increment(c.bars + 0), w: increment(round2(c.srcWeight) + 0)}};
+  if(hasLeft) upd[c.leftItemId] = {p: increment(-c.leftPieces + 0), w: increment(-round2(c.leftWeight) + 0)};
   const batch = writeBatch(db);
-  batch.set(doc(db, 'stock', unitId), {
-    lastTxn: t.id,
-    [t.itemKey]: {p: increment(n + 0), w: increment(round2(c.srcWeight) + 0)},
-    [c.leftItemId]: {p: increment(-n + 0), w: increment(-round2(c.leftWeight) + 0)}
-  }, {merge:true});
+  batch.set(doc(db, 'stock', unitId), upd, {merge:true});
   batch.delete(doc(db, 'txns', t.id));
   await batch.commit();
 }
@@ -767,11 +777,11 @@ async function exportLogCSV(fromStr, toStr){
   let list = snap.docs.map(parseTxn);
   if(fromStr){ const f = new Date(fromStr + 'T00:00:00'); list = list.filter(t => t.ts >= f.getTime()); }
   if(toStr){ const e = new Date(toStr + 'T23:59:59.999'); list = list.filter(t => t.ts <= e.getTime()); }
-  const rows = [['Date & time', 'Type', 'From unit', 'To unit', 'Shape', 'Size', 'Grade', 'Make', 'Length (mm)', 'Pieces', 'Weight (kg)', 'Note', 'Entered by', 'Cut length (mm)', 'Leftover length (mm)']];
+  const rows = [['Date & time', 'Type', 'From unit', 'To unit', 'Shape', 'Size', 'Grade', 'Make', 'Length (mm)', 'Pieces', 'Weight (kg)', 'Note', 'Entered by', 'Cut details', 'Wastage (kg)', 'Leftover length (mm)']];
   list.forEach(t => {
     const it = t.item || STATE.items[t.itemKey] || {};
     rows.push([timeStamp(new Date(t.ts)), t.cut ? 'cut' : t.type, t.fromUnit ? unitLabel(t.fromUnit) : '', t.toUnit ? unitLabel(t.toUnit) : '',
-      it.shape || '', it.size || '', it.grade || '', it.make || '', it.length || '', t.pieces, round2(t.weight), t.note, t.user, t.cut ? t.cut.cutLength : '', (t.cut && t.cut.leftItem) ? (t.cut.leftItem.length || '') : '']);
+      it.shape || '', it.size || '', it.grade || '', it.make || '', it.length || '', t.pieces, round2(t.weight), t.note, t.user, t.cut ? cutDetails(t.cut) : '', t.cut ? (t.cut.wasteWeight || '') : '', (t.cut && t.cut.leftItem) ? (t.cut.leftItem.length || '') : '']);
   });
   downloadCSV('stockyard-log-' + dayStamp(new Date()) + '.csv', rows);
   return list.length;
@@ -811,7 +821,7 @@ function render(){
         <div class="brand-icon">${ICONS.hex}</div>
         <div>
           <div class="brand-title">STOCKYARD</div>
-          <div class="brand-sub">BAR &amp; SECTION INVENTORY · BUILD 28-NOV-CUT</div>
+          <div class="brand-sub">BAR &amp; SECTION INVENTORY · BUILD 29-NOV-MULTICUT</div>
         </div>
         <div class="whoami"><b>${esc(STATE.user.name||STATE.user.email)}</b><span id="syncBadge" class="sync"></span><br>${STATE.user.role==='admin'?'Admin · all units':'Staff · '+esc(unitName(STATE.user.unitId))} · <button class="linkbtn" id="signOutBtn">Sign out</button></div>
       </div>
@@ -1032,7 +1042,7 @@ function txnRow(t, editable){
   const kind = t.cut ? 'cut' : t.type;
   const toneMap = {receive:'green', issue:'red', transfer:'amber', cut:'amber'};
   const labelMap = {receive:'RECEIVED', issue:'ISSUED', transfer:'TRANSFER', cut:'CUT'};
-  const cutText = t.cut ? ' · cut ' + fmtLen(t.cut.cutLength) + ' each, leftover ' + (t.cut.leftItem ? fmtLen(t.cut.leftItem.length) : '?') : '';
+  const cutText = t.cut ? cutDescription(t.cut) : '';
   const where = t.type==='transfer' ? (unitName(t.fromUnit)+' → '+unitName(t.toUnit)) :
                 t.type==='receive' ? unitName(t.toUnit) : unitName(t.fromUnit);
   const actions = editable ? `<div class="txn-actions">
@@ -1075,13 +1085,13 @@ function stockCards(){
   const cards = rows.length ? rows.map(r=>`
     <div class="card tight">
       <div class="stock-card-top">
-        <span style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span class="shape-tag"><span class="shape-icon">${shapeIcon(r.it.shape)}</span><span class="mono" style="font-size:12.5px;">${esc(r.it.size)}</span></span>${r.it.length ? `<span class="pill pill-steel" style="text-transform:none;font-size:11.5px;">Length ${fmtLen(r.it.length)}</span>` : ''}</span>
+        <span style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span class="shape-tag"><span class="shape-icon">${shapeIcon(r.it.shape)}</span><span class="mono" style="font-size:21px;font-weight:600;">${esc(r.it.size)}</span></span>${r.it.length ? `<span class="pill pill-steel" style="text-transform:none;font-size:14px;padding:3px 10px;">Length ${fmtLen(r.it.length)}</span>` : ''}</span>
         <div style="text-align:right;">
-          <div class="mono" style="font-size:13.5px;font-weight:500;">${fmt(r.totalWeight,1)} kg</div>
-          <div class="mono" style="font-size:13.5px;font-weight:500;">${fmt(r.totalPieces)} pcs</div>
+          <div class="mono" style="font-size:19px;font-weight:600;">${fmt(r.totalWeight,1)} kg</div>
+          <div class="mono" style="font-size:19px;font-weight:600;">${fmt(r.totalPieces)} pcs</div>
         </div>
       </div>
-      <div style="font-size:12px;color:var(--textDim);margin-bottom:8px;">Grade: <span style="color:var(--text);font-weight:500;">${esc(r.it.grade)}</span>${r.it.make?` · Make: <span style="color:var(--text);font-weight:500;">${esc(r.it.make)}</span>`:''}</div>
+      <div style="font-size:17px;color:var(--textDim);margin:4px 0 12px;">Grade: <span style="color:var(--text);font-weight:700;">${esc(r.it.grade)}</span>${r.it.make?` · Make: <span style="color:var(--text);font-weight:700;">${esc(r.it.make)}</span>`:''}</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         ${(STATE.units||[]).map(u=>`<div class="unit-chip"><div class="u-name">${esc(u.name)}</div><div class="u-val">${fmt(r.perUnit[u.id].weight,1)} kg</div><div class="u-val">${fmt(r.perUnit[u.id].pieces)} pcs</div></div>`).join('')}
       </div>
@@ -1354,18 +1364,32 @@ function wireTransfer(){
   });
 }
 
-/* ---------- Cut a length off a piece: the customer's piece is issued, the leftover stays in stock ---------- */
+/* ---------- Cut pieces off longer bars: customer's pieces issued, sawing wastage written off, leftover stays in stock ---------- */
+function cutDescription(c){
+  let d = ' · cut ';
+  if(c.cuts && c.cuts.length) d += c.cuts.map(r => r.n + '×' + r.len).join(' + ') + ' mm' + (c.bars > 1 ? ' from ' + c.bars + ' bars' : '');
+  else d += fmtLen(c.cutLength) + ' each';
+  d += c.leftItem ? ', leftover ' + fmtLen(c.leftItem.length) : ', no leftover';
+  if(c.wasteWeight) d += ', wastage ' + (Math.round(c.wasteWeight * 100) / 100) + ' kg';
+  return d;
+}
+function cutDetails(c){
+  if(c.cuts && c.cuts.length)
+    return c.cuts.map(r => r.n + ' x ' + r.len + ' mm').join(' + ') + (c.bars > 1 ? ' per bar, ' + c.bars + ' bars' : '') + (c.wasteMm ? '; wastage ' + c.wasteMm + ' mm per cut' : '');
+  return c.cutLength + ' mm each';
+}
+
 function cutFormHtml(){
   const units = STATE.units||[];
   const canUnits = isAdmin() ? units : units.filter(u=>u.id===STATE.user.unitId);
   const lastUnit = getLastUnit('cut', canUnits);
   return `
     <div class="card">
-      <p class="imp-help">Use this when you cut a length off a longer bar for a customer. The customer's piece is issued, and the leftover piece stays in stock with its new, shorter length.</p>
+      <p class="imp-help">Use this when you cut pieces off longer bars for a customer. The customer's pieces are issued, the sawing wastage is written off, and the leftover piece stays in stock with its new, shorter length.</p>
       <div class="field"><span class="field-label">Cutting in unit</span>
         <select id="cUnit">${canUnits.map(u=>`<option value="${u.id}" ${u.id===lastUnit?'selected':''}>${esc(u.name)}</option>`).join('')}</select>
       </div>
-      <div class="field"><span class="field-label">Piece to cut from</span><select id="cItem"><option value="">Select item…</option></select></div>
+      <div class="field"><span class="field-label">Bar to cut from</span><select id="cItem"><option value="">Select item…</option></select></div>
       <div id="cBody"></div>
       <div class="field"><span class="field-label">Note (optional)</span><input id="cNote" placeholder="e.g. customer / order no."/></div>
       <button class="btn btn-amber" id="cSubmit" disabled>Cut and issue</button>
@@ -1376,7 +1400,8 @@ function wireCut(formEl){
   formEl.innerHTML = cutFormHtml();
   const unitSel = document.getElementById('cUnit'), itemSel = document.getElementById('cItem');
   const body = document.getElementById('cBody'), btn = document.getElementById('cSubmit');
-  let sel = null, kpm = 0;
+  let sel = null, kpm = 0, rows = [{n:'1', len:'', w:'', auto:true}];
+  const savedWaste = (()=>{ try{ const v = localStorage.getItem('stockyard_cut_waste'); return (v !== null && v !== '') ? v : '3'; }catch(e){ return '3'; } })();
 
   function refreshItems(){
     const avail = availableItems(unitSel.value).filter(a => a.s.pieces > 0);
@@ -1386,36 +1411,106 @@ function wireCut(formEl){
     itemSel._syncSearchLabel && itemSel._syncSearchLabel();
   }
 
+  function readRows(){
+    return Array.from(document.querySelectorAll('#cRows .cutrow')).map(el => {
+      const cw = el.querySelector('.cw');
+      return {n: el.querySelector('.cn').value, len: el.querySelector('.cl').value, w: cw.value, auto: cw.dataset.auto !== '0', exact: cw.dataset.exact};
+    });
+  }
+
   function plan(){
     if(!sel) return {ok:false, msg:''};
-    const n = Math.round(Number(document.getElementById('cCount').value)||0);
-    const len = Number(document.getElementById('cLen').value)||0;
-    const w = round2(Number(document.getElementById('cW').value)||0);
-    if(n < 1) return {ok:false, msg:'Enter how many pieces you are cutting.'};
-    if(n > sel.s.pieces) return {ok:false, msg:'This line only has ' + fmt(sel.s.pieces) + ' piece(s).'};
-    if(!(len > 0) || !(w > 0)) return {ok:false, msg:'Enter the length (mm) or the weight (kg) you are cutting off each piece.'};
+    const B = Math.round(Number(document.getElementById('cBars').value) || 0);
+    const waste = Math.max(0, Number(document.getElementById('cWaste').value) || 0);
+    if(B < 1) return {ok:false, msg:'Enter how many bars you are cutting from.'};
+    if(B > sel.s.pieces) return {ok:false, msg:'This line only has ' + fmt(sel.s.pieces) + ' bar(s).'};
+    const rs = [];
+    const raw = readRows().filter(r => Number(r.n) > 0 || Number(r.len) > 0 || Number(r.w) > 0);
+    if(!raw.length) return {ok:false, msg:'Enter how many pieces you are cutting from each bar and their length.'};
+    for(const r of raw){
+      const n = Math.round(Number(r.n) || 0), len = Number(r.len) || 0;
+      const each = (r.auto && r.exact) ? Number(r.exact) : (Number(r.w) || 0);
+      if(n < 1 || !(len > 0) || !(each > 0)) return {ok:false, msg:'Fill in the pieces and the length (or weight) on every row.'};
+      rs.push({n, len, w: each});
+    }
+    const perBarPieces = rs.reduce((a, r) => a + r.n, 0);
+    const used = rs.reduce((a, r) => a + r.n * (r.len + waste), 0);          // each piece uses its length + wastage
     const srcLen = Number(sel.it.length) || 0;
+    if(srcLen > 0 && used > srcLen + 0.001){
+      const cap = rs.length === 1 ? ' At most ' + Math.floor(srcLen / (rs[0].len + waste)) + ' pieces fit in one bar.' : '';
+      return {ok:false, msg:'These cuts need ' + fmtLen(used) + ' from each bar (including ' + waste + ' mm wastage per cut), but each bar is only ' + fmtLen(srcLen) + '.' + cap};
+    }
     const pieceW = sel.s.weight / sel.s.pieces;
-    const srcRemoved = n === sel.s.pieces ? round2(sel.s.weight) : round2(n * pieceW);
-    const issued = round2(n * w);
-    const leftTotal = round2(srcRemoved - issued);
-    const leftEach = leftTotal / n;
-    // leftover length: from the recorded length, or (if none recorded) from the balance weight
-    const leftLen = srcLen > 0 ? Math.round((srcLen - len) * 100) / 100 : Math.round(leftEach / kpm * 1000);
-    if((srcLen > 0 && len >= srcLen) || leftTotal <= 0.005 || leftLen <= 0)
-      return {ok:false, msg:'Nothing would be left over. Use Issue instead if the whole piece goes to the customer.'};
-    return {ok:true, n, len, w, srcLen, srcRemoved, issued, leftTotal, leftEach, leftLen};
+    const srcRemoved = B === sel.s.pieces ? round2(sel.s.weight) : round2(B * pieceW);
+    const custW = round2(B * rs.reduce((a, r) => a + r.n * r.w, 0));
+    const wasteTheo = round2(B * perBarPieces * waste / 1000 * kpm);
+    const leftCandidate = round2(srcRemoved - custW - wasteTheo);
+    const leftLen = srcLen > 0 ? Math.round((srcLen - used) * 100) / 100
+                               : (leftCandidate > 0 ? Math.round((leftCandidate / B) / kpm * 1000) : 0);
+    const hasLeft = leftLen > 0.5;
+    let leftTotal = 0, wasteW = wasteTheo;
+    if(hasLeft){
+      if(leftCandidate <= 0.005) return {ok:false, msg:'The recorded weight of this line is too low for these cuts. Check the line weight, or use Issue.'};
+      leftTotal = leftCandidate;
+    } else {
+      wasteW = round2(srcRemoved - custW);                                  // bar fully used: whatever is not the customer's is wastage
+      if(wasteW < -0.005) return {ok:false, msg:'The cut pieces weigh more than the bar. Check the lengths.'};
+      if(wasteW < 0) wasteW = 0;
+    }
+    return {ok:true, B, waste, rows: rs, perBarPieces, used, custPieces: B * perBarPieces, custW, wasteW, srcRemoved,
+            hasLeft, leftLen, leftTotal, leftEach: hasLeft ? leftTotal / B : 0, srcLen};
   }
 
   function showPlan(){
     const p = plan();
     const el = document.getElementById('cPreview');
     if(!el) return;
-    if(!p.ok){ el.textContent = p.msg || 'Enter the length or the weight you are cutting off.'; btn.disabled = true; return; }
-    el.innerHTML = 'Customer gets <b>' + p.n + ' × ' + fmtLen(p.len) + '</b> (' + fmt(p.issued, 2) + ' kg).<br>' +
-      'Leftover stays in stock: <b>' + p.n + ' piece(s) of ' + fmtLen(p.leftLen) + '</b>, about ' + fmt(p.leftEach, 2) + ' kg each' +
-      (p.srcLen > 0 ? '.' : ' (length worked out from the balance weight, because this line has no length recorded).');
+    if(!p.ok){ el.textContent = p.msg || 'Enter the pieces and the length you are cutting.'; btn.disabled = true; return; }
+    const list = p.rows.map(r => r.n + ' × ' + fmtLen(r.len)).join(' + ');
+    el.innerHTML =
+      'Customer gets <b>' + p.custPieces + ' pieces</b> (' + list + (p.B > 1 ? ' from each of ' + p.B + ' bars' : '') + ') = <b>' + fmt(p.custW, 2) + ' kg</b>.<br>' +
+      'Each bar uses ' + fmtLen(p.used) + ', including ' + p.waste + ' mm wastage per cut.<br>' +
+      'Wastage written off: <b>' + fmt(p.wasteW, 2) + ' kg</b>.<br>' +
+      (p.hasLeft
+        ? 'Leftover stays in stock: <b>' + p.B + ' piece(s) of ' + fmtLen(p.leftLen) + '</b>, about ' + fmt(p.leftEach, 2) + ' kg each' +
+          (p.srcLen > 0 ? '.' : ' (length worked out from the balance weight, because this line has no length recorded).')
+        : 'Nothing is left over: the bar(s) are fully used.');
     btn.disabled = false;
+  }
+
+  function rowsHtml(){
+    return rows.map((r, i) => `<div class="cutrow">
+        <div class="field"><span class="field-label">${i === 0 ? 'Pcs per bar' : '&nbsp;'}</span><input class="cn" type="number" min="1" step="1" value="${esc(r.n)}"/></div>
+        <div class="field"><span class="field-label">${i === 0 ? 'Length, mm' : '&nbsp;'}</span><input class="cl" type="number" min="0" step="1" placeholder="e.g. 120" value="${esc(r.len)}"/></div>
+        <div class="field"><span class="field-label">${i === 0 ? 'kg each' : '&nbsp;'}</span><input class="cw" type="number" min="0" step="0.01" placeholder="auto" value="${esc(r.w)}" data-auto="${r.auto === false ? '0' : '1'}" ${r.exact ? 'data-exact="' + esc(r.exact) + '"' : ''}/></div>
+        <button type="button" class="iconbtn cdel" title="Remove this size" ${rows.length === 1 ? 'disabled' : ''}>${ICONS.trash}</button>
+      </div>`).join('');
+  }
+
+  function renderRows(){
+    document.getElementById('cRows').innerHTML = rowsHtml();
+    document.querySelectorAll('#cRows .cutrow').forEach((el, i) => {
+      const cl = el.querySelector('.cl'), cw = el.querySelector('.cw');
+      el.querySelector('.cn').addEventListener('input', showPlan);
+      cl.addEventListener('input', ()=>{                                    // length typed -> weight fills in (exact value kept for the maths)
+        const len = Number(cl.value) || 0;
+        cw.dataset.auto = '1';
+        cw.dataset.exact = len > 0 ? String(kpm * len / 1000) : '';
+        cw.value = len > 0 ? round2(kpm * len / 1000) : '';
+        showPlan();
+      });
+      cw.addEventListener('input', ()=>{                                    // weight typed -> length fills in
+        const w = Number(cw.value) || 0;
+        cw.dataset.auto = '0';
+        cl.value = w > 0 ? Math.round(w / kpm * 1000) : '';
+        showPlan();
+      });
+      el.querySelector('.cdel').addEventListener('click', ()=>{
+        rows = readRows(); rows.splice(i, 1);
+        if(!rows.length) rows = [{n:'1', len:'', w:'', auto:true}];
+        renderRows(); showPlan();
+      });
+    });
   }
 
   function renderBody(){
@@ -1424,27 +1519,27 @@ function wireCut(formEl){
     const nums = parseSizeNums(sel.it.size);
     kpm = kgPerMeter(sel.it.shape, nums[0], nums[1]);
     if(!kpm){ body.innerHTML = '<div class="imp-warn">The weight per metre of this size is not known, so a cut cannot be worked out. Use Issue instead.</div>'; btn.disabled = true; return; }
+    rows = [{n:'1', len:'', w:'', auto:true}];
     const pw = sel.s.weight / sel.s.pieces;
     body.innerHTML = `
-      <div class="imp-help">This line has <b>${fmt(sel.s.pieces)} pcs</b>, about <b>${fmt(pw,2)} kg</b> each${sel.it.length ? ', each <b>'+fmtLen(sel.it.length)+'</b> long' : ' (length not recorded)'}.</div>
+      <div class="imp-help">This line has <b>${fmt(sel.s.pieces)} bar(s)</b>, about <b>${fmt(pw,2)} kg</b> each${sel.it.length ? ', each <b>'+fmtLen(sel.it.length)+'</b> long' : ' (length not recorded)'}.</div>
       <div class="row">
-        <div class="field"><span class="field-label">Pieces to cut (max ${fmt(sel.s.pieces)})</span><input id="cCount" type="number" min="1" max="${sel.s.pieces}" step="1" value="1"/></div>
-        <div class="field"><span class="field-label">Length cut off each, mm</span><input id="cLen" type="number" min="0" step="1" placeholder="e.g. 2000"/></div>
+        <div class="field"><span class="field-label">Bars to cut from (max ${fmt(sel.s.pieces)})</span><input id="cBars" type="number" min="1" max="${sel.s.pieces}" step="1" value="1"/></div>
+        <div class="field"><span class="field-label">Wastage per cut, mm</span><input id="cWaste" type="number" min="0" step="0.5" value="${esc(savedWaste)}"/></div>
       </div>
-      <div class="field"><span class="field-label">Weight cut off each, kg</span><input id="cW" type="number" min="0" step="0.01" placeholder="fills in from the length, or type it"/>
-        <span class="field-hint">Type the length and the weight fills in. Or type the weight and the length fills in.</span></div>
-      <div class="imp-warn" id="cPreview" style="background:var(--surface2);color:var(--text);">Enter the length or the weight you are cutting off.</div>`;
+      <div class="field-label" style="margin-bottom:6px;">Pieces cut from each bar</div>
+      <div id="cRows"></div>
+      <button type="button" class="btn btn-ghost" id="cAddRow" style="margin-bottom:14px;">+ Add another size</button>
+      <div class="imp-warn" id="cPreview" style="background:var(--surface2);color:var(--text);line-height:1.6;">Enter the pieces and the length you are cutting.</div>`;
     btn.disabled = true;
-    document.getElementById('cCount').addEventListener('input', showPlan);
-    document.getElementById('cLen').addEventListener('input', ()=>{
-      const len = Number(document.getElementById('cLen').value)||0;
-      document.getElementById('cW').value = len > 0 ? round2(kpm * len / 1000) : '';
+    renderRows();
+    document.getElementById('cBars').addEventListener('input', showPlan);
+    document.getElementById('cWaste').addEventListener('input', ()=>{
+      try{ localStorage.setItem('stockyard_cut_waste', document.getElementById('cWaste').value); }catch(e){}
       showPlan();
     });
-    document.getElementById('cW').addEventListener('input', ()=>{
-      const w = Number(document.getElementById('cW').value)||0;
-      document.getElementById('cLen').value = w > 0 ? Math.round(w / kpm * 1000) : '';
-      showPlan();
+    document.getElementById('cAddRow').addEventListener('click', ()=>{
+      rows = readRows(); rows.push({n:'1', len:'', w:'', auto:true}); renderRows(); showPlan();
     });
   }
 
@@ -1459,18 +1554,24 @@ function wireCut(formEl){
     const unitId = unitSel.value, key = itemSel.value;
     if(!isAdmin() && unitId !== STATE.user.unitId) return showToast('You can only cut in your own unit', 'red');
     const srcItem = STATE.items[key];
-    const leftItem = {shape: srcItem.shape, size: srcItem.size, grade: srcItem.grade, make: srcItem.make || '', length: normLen(p.leftLen)};
-    const leftId = itemIdOf(leftItem.shape, leftItem.size, leftItem.grade, leftItem.make, leftItem.length);
+    let leftItem = null, leftId = null;
+    if(p.hasLeft){
+      leftItem = {shape: srcItem.shape, size: srcItem.size, grade: srcItem.grade, make: srcItem.make || '', length: normLen(p.leftLen)};
+      leftId = itemIdOf(leftItem.shape, leftItem.size, leftItem.grade, leftItem.make, leftItem.length);
+      if(!STATE.items[leftId]) STATE.items[leftId] = leftItem;
+    }
     const note = document.getElementById('cNote').value.trim();
     // show the result straight away; Firebase confirms it in the background
-    if(!STATE.items[leftId]) STATE.items[leftId] = leftItem;
-    optimisticStockDelta(unitId, key, -p.n, -p.srcRemoved);
-    optimisticStockDelta(unitId, leftId, p.n, p.leftTotal);
-    optimisticTxn({type:'issue', itemKey:key, item:srcItem, fromUnit:unitId, toUnit:'', pieces:p.n, weight:p.issued, note, user: STATE.user.email,
-      cut: {leftItemId:leftId, leftItem, cutLength:p.len, srcWeight:p.srcRemoved, leftWeight:p.leftTotal}});
+    optimisticStockDelta(unitId, key, -p.B, -p.srcRemoved);
+    if(p.hasLeft) optimisticStockDelta(unitId, leftId, p.B, p.leftTotal);
+    const cuts = p.rows.map(r => ({n: r.n, len: r.len, w: round2(r.w)}));
+    optimisticTxn({type:'issue', itemKey:key, item:srcItem, fromUnit:unitId, toUnit:'', pieces:p.custPieces, weight:p.custW, note, user: STATE.user.email,
+      cut: {leftItemId: leftId || '', leftItem, cutLength: cuts.length === 1 ? cuts[0].len : 0, srcWeight: p.srcRemoved, leftWeight: p.hasLeft ? p.leftTotal : 0,
+            bars: p.B, leftPieces: p.hasLeft ? p.B : 0, cuts, wasteMm: p.waste, wasteWeight: p.wasteW}});
     renderTab();
-    afterCommit(commitCut({unitId, srcId:key, srcItem, leftId, leftItem, n:p.n, srcWeight:p.srcRemoved, leftWeight:p.leftTotal,
-      issuedWeight:p.issued, cutLength:p.len, note}), 'Cut recorded. Leftover ' + fmtLen(leftItem.length) + ' is in stock');
+    afterCommit(commitCut({unitId, srcId:key, srcItem, bars:p.B, srcWeight:p.srcRemoved, leftId, leftItem, leftWeight:p.leftTotal,
+      issuedPieces:p.custPieces, issuedWeight:p.custW, wasteWeight:p.wasteW, wasteMm:p.waste, cuts, note}),
+      p.hasLeft ? 'Cut recorded. Leftover ' + fmtLen(leftItem.length) + ' is in stock' : 'Cut recorded. Nothing left over');
   });
 }
 
