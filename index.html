@@ -120,6 +120,12 @@ input:focus,select:focus{border-color:var(--steel);}
 .cutrow{display:grid;grid-template-columns:.9fr 1.3fr 1.2fr 34px;gap:8px;align-items:end;}
 .cutrow .iconbtn{margin-bottom:14px;height:42px;width:34px;}
 .cutrow .iconbtn:disabled{opacity:.35;cursor:not-allowed;}
+.modal-card{max-height:92vh;overflow-y:auto;}
+.gradeRow{padding:12px 0;border-bottom:1px solid var(--border);cursor:pointer;}
+.gradeRow:last-child{border-bottom:none;}
+.gradeRow:hover{background:var(--surface2);}
+.grade-head{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px;font-size:18px;}
+.grade-lens{display:flex;gap:6px;flex-wrap:wrap;}
 textarea{width:100%;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:10px 12px;color:var(--text);font-size:12px;font-family:'IBM Plex Mono',monospace;outline:none;box-sizing:border-box;resize:vertical;}
 textarea:focus{border-color:var(--steel);}
 .imp-help{font-size:12.5px;color:var(--textDim);line-height:1.6;margin:0 0 14px;}
@@ -371,7 +377,7 @@ function subscribeData(){
 
 function subscribeTxns(){
   if(unsubTxns){ try{ unsubTxns(); }catch(e){} }
-  const q = query(collection(db, 'txns'), orderBy('ts', 'desc'), limit(logLimit));
+  const q = logFull ? query(collection(db, 'txns'), orderBy('ts', 'desc')) : query(collection(db, 'txns'), orderBy('ts', 'desc'), limit(logLimit));
   unsubTxns = onSnapshot(q, snap => {
     STATE.recent = snap.docs.map(parseTxn);
     pend.txns = snap.metadata.hasPendingWrites;
@@ -393,7 +399,7 @@ function parseTxn(d){
                   bars: Number(x.bars) || Number(x.pieces) || 0,
                   leftPieces: x.leftPieces !== undefined ? (Number(x.leftPieces) || 0) : (Number(x.pieces) || 0),
                   cuts: Array.isArray(x.cuts) ? x.cuts.map(c => ({n: Number(c.n)||0, len: Number(c.len)||0, w: Number(c.w)||0})) : null,
-                  wasteMm: Number(x.wasteMm)||0, wasteWeight: Number(x.wasteWeight)||0} : null
+                  wasteMm: Number(x.wasteMm)||0, wasteWeight: Number(x.wasteWeight)||0, relength: !!x.relength} : null
   };
 }
 
@@ -415,7 +421,8 @@ function rebuildStock(snap){
 // called whenever Firestore pushes new data (ours or another device's)
 function onData(){
   if(!STATE || !STATE.user || !appRendered) return;
-  if(TAB === 'dashboard' || TAB === 'history') renderTab();
+  if(TAB === 'dashboard') renderTab();
+  else if(TAB === 'history') refreshLogList();
   else if(TAB === 'stock'){
     const el = document.getElementById('stockList');
     if(el) el.innerHTML = stockCards();
@@ -551,6 +558,74 @@ async function deleteCutTxn(t){
   batch.set(doc(db, 'stock', unitId), upd, {merge:true});
   batch.delete(doc(db, 'txns', t.id));
   await batch.commit();
+}
+
+/* ---------- correct a whole entry: undo its old effect on stock and apply the corrected one, in one save ---------- */
+function effectsOf(e){
+  const p = Number(e.pieces) || 0, w = round2(e.weight);
+  if(e.type === 'receive') return [[e.toUnit, e.itemId, e.item, p, w]];
+  if(e.type === 'issue') return [[e.fromUnit, e.itemId, e.item, -p, -w]];
+  return [[e.fromUnit, e.itemId, e.item, -p, -w], [e.toUnit, e.itemId, e.item, p, w]];
+}
+
+async function replaceTxn(t, ne){
+  const old = {type: t.type, fromUnit: t.fromUnit, toUnit: t.toUnit, itemId: t.itemKey, item: t.item || STATE.items[t.itemKey], pieces: t.pieces, weight: t.weight};
+  const net = {};
+  const add = (u, id, item, dp, dw) => {
+    const m = net[u] || (net[u] = {});
+    const x = m[id] || (m[id] = {p: 0, w: 0, item});
+    x.p += dp; x.w = round2(x.w + dw); x.item = item;
+  };
+  effectsOf(old).forEach(([u, id, item, dp, dw]) => add(u, id, item, -dp, -dw));
+  effectsOf(ne).forEach(([u, id, item, dp, dw]) => add(u, id, item, dp, dw));
+  // a correction must never push any line below zero
+  Object.keys(net).forEach(u => Object.keys(net[u]).forEach(id => {
+    const x = net[u][id], cur = stockOf(u, id);
+    if(cur.pieces + x.p < -0.001 || cur.weight + x.w < -0.005)
+      throw new Error("Can't apply that correction. It would take " + itemLabel(x.item) + ' below zero in ' + unitName(u) + '. Stock has likely moved since this entry was made.');
+  }));
+  const batch = writeBatch(db);
+  Object.keys(net).forEach(u => {
+    const upd = {lastTxn: t.id};
+    let any = false;
+    Object.keys(net[u]).forEach(id => {
+      const x = net[u][id];
+      if(x.p || x.w){ upd[id] = itemFieldValue(x.item, x.p, x.w); any = true; }
+    });
+    if(any) batch.set(doc(db, 'stock', u), upd, {merge: true});
+  });
+  let note = String(ne.note || '').replace(/\s*\[edited by [^\]]*\]\s*$/, '').trim();
+  note = (note ? note + ' ' : '') + '[edited by ' + (STATE.user.name || STATE.user.email) + ']';
+  const fields = {
+    type: ne.type, itemId: ne.itemId,
+    item: {shape: ne.item.shape, size: ne.item.size, grade: ne.item.grade, make: ne.item.make || '', length: Number(ne.item.length) || 0},
+    fromUnit: ne.fromUnit || '', toUnit: ne.toUnit || '', pieces: Number(ne.pieces) || 0, weight: round2(ne.weight), note
+  };
+  if(ne.when) fields.ts = Timestamp.fromDate(ne.when);
+  batch.update(doc(db, 'txns', t.id), fields);
+  await batch.commit();
+}
+
+// moving bars to a line that has a length is saved like a cut with nothing issued, so it can be undone from the Log
+function commitRelength(c){
+  const txnRef = doc(collection(db, 'txns'));
+  const txnId = txnRef.id;
+  const snap = it => ({shape: it.shape, size: it.size, grade: it.grade, make: it.make || '', length: Number(it.length) || 0});
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'stock', c.unitId), {
+    lastTxn: txnId,
+    [c.srcId]: itemFieldValue(c.srcItem, -c.n, -c.weight),
+    [c.leftId]: itemFieldValue(c.leftItem, c.n, c.weight)
+  }, {merge: true});
+  batch.set(txnRef, {
+    ts: serverTimestamp(), type: 'issue', cut: true, relength: true,
+    itemId: c.srcId, item: snap(c.srcItem), leftItemId: c.leftId, leftItem: snap(c.leftItem),
+    fromUnit: c.unitId, toUnit: '', pieces: 0, weight: 0,
+    bars: c.n, cuts: [], wasteMm: 0, wasteWeight: 0, cutLength: 0,
+    srcWeight: c.weight, leftPieces: c.n, leftWeight: c.weight,
+    note: '', user: STATE.user.email, userName: STATE.user.name
+  });
+  return batch.commit();
 }
 
 async function renameUnitFb(id, name){
@@ -780,7 +855,7 @@ async function exportLogCSV(fromStr, toStr){
   const rows = [['Date & time', 'Type', 'From unit', 'To unit', 'Shape', 'Size', 'Grade', 'Make', 'Length (mm)', 'Pieces', 'Weight (kg)', 'Note', 'Entered by', 'Cut details', 'Wastage (kg)', 'Leftover length (mm)']];
   list.forEach(t => {
     const it = t.item || STATE.items[t.itemKey] || {};
-    rows.push([timeStamp(new Date(t.ts)), t.cut ? 'cut' : t.type, t.fromUnit ? unitLabel(t.fromUnit) : '', t.toUnit ? unitLabel(t.toUnit) : '',
+    rows.push([timeStamp(new Date(t.ts)), t.cut ? (t.cut.relength ? 'length set' : 'cut') : t.type, t.fromUnit ? unitLabel(t.fromUnit) : '', t.toUnit ? unitLabel(t.toUnit) : '',
       it.shape || '', it.size || '', it.grade || '', it.make || '', it.length || '', t.pieces, round2(t.weight), t.note, t.user, t.cut ? cutDetails(t.cut) : '', t.cut ? (t.cut.wasteWeight || '') : '', (t.cut && t.cut.leftItem) ? (t.cut.leftItem.length || '') : '']);
   });
   downloadCSV('stockyard-log-' + dayStamp(new Date()) + '.csv', rows);
@@ -821,7 +896,7 @@ function render(){
         <div class="brand-icon">${ICONS.hex}</div>
         <div>
           <div class="brand-title">STOCKYARD</div>
-          <div class="brand-sub">BAR &amp; SECTION INVENTORY · BUILD 29-NOV-MULTICUT</div>
+          <div class="brand-sub">BAR &amp; SECTION INVENTORY · BUILD 01-DEC-CORRECT</div>
         </div>
         <div class="whoami"><b>${esc(STATE.user.name||STATE.user.email)}</b><span id="syncBadge" class="sync"></span><br>${STATE.user.role==='admin'?'Admin · all units':'Staff · '+esc(unitName(STATE.user.unitId))} · <button class="linkbtn" id="signOutBtn">Sign out</button></div>
       </div>
@@ -830,7 +905,7 @@ function render(){
     <div class="wrap" id="tabContent" style="padding-top:20px;"></div>
   `;
   document.querySelectorAll('.tab').forEach(btn=>{
-    btn.addEventListener('click', ()=>{ TAB = btn.dataset.tab; render(); });
+    btn.addEventListener('click', ()=>{ TAB = btn.dataset.tab; if(TAB !== 'history' && logFull){ logFull = false; logQuery = ''; subscribeTxns(); } render(); });
   });
   document.getElementById('signOutBtn').addEventListener('click', ()=> signOut(auth));
   updateSyncBadge();
@@ -1032,6 +1107,7 @@ function viewDashboard(){
       </div>
       ${shapeRows}
     </div>
+    ${gradeSummaryHtml()}
     <div class="section-title">Recent activity</div>
     <div class="card" style="margin-top:8px;">${recentHtml}</div>
   `;
@@ -1039,9 +1115,9 @@ function viewDashboard(){
 
 function txnRow(t, editable){
   const it = t.item || STATE.items[t.itemKey];
-  const kind = t.cut ? 'cut' : t.type;
-  const toneMap = {receive:'green', issue:'red', transfer:'amber', cut:'amber'};
-  const labelMap = {receive:'RECEIVED', issue:'ISSUED', transfer:'TRANSFER', cut:'CUT'};
+  const kind = t.cut ? (t.cut.relength ? 'relength' : 'cut') : t.type;
+  const toneMap = {receive:'green', issue:'red', transfer:'amber', cut:'amber', relength:'steel'};
+  const labelMap = {receive:'RECEIVED', issue:'ISSUED', transfer:'TRANSFER', cut:'CUT', relength:'LENGTH SET'};
   const cutText = t.cut ? cutDescription(t.cut) : '';
   const where = t.type==='transfer' ? (unitName(t.fromUnit)+' → '+unitName(t.toUnit)) :
                 t.type==='receive' ? unitName(t.toUnit) : unitName(t.fromUnit);
@@ -1091,7 +1167,7 @@ function stockCards(){
           <div class="mono" style="font-size:19px;font-weight:600;">${fmt(r.totalPieces)} pcs</div>
         </div>
       </div>
-      <div style="font-size:17px;color:var(--textDim);margin:4px 0 12px;">Grade: <span style="color:var(--text);font-weight:700;">${esc(r.it.grade)}</span>${r.it.make?` · Make: <span style="color:var(--text);font-weight:700;">${esc(r.it.make)}</span>`:''}</div>
+      <div style="font-size:17px;color:var(--textDim);margin:4px 0 12px;">Grade: <span style="color:var(--text);font-weight:700;">${esc(r.it.grade)}</span>${r.it.make?` · Make: <span style="color:var(--text);font-weight:700;">${esc(r.it.make)}</span>`:''}${r.it.length ? '' : ' · <span style="color:var(--textFaint);font-size:15px;">Length not recorded</span>'}</div>${(isAdmin() && !r.it.length && r.totalPieces > 0) ? `<button class="btn btn-ghost" style="margin:0 0 12px;padding:8px 14px;font-size:13px;width:auto;" data-setlen="${r.key}">Set length</button>` : ''}
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
         ${(STATE.units||[]).map(u=>`<div class="unit-chip"><div class="u-name">${esc(u.name)}</div><div class="u-val">${fmt(r.perUnit[u.id].weight,1)} kg</div><div class="u-val">${fmt(r.perUnit[u.id].pieces)} pcs</div></div>`).join('')}
       </div>
@@ -1220,19 +1296,279 @@ function issueFormHtml(){
 
 /* ---------- History ---------- */
 let historyFilter = 'All';
+/* ---------- Dashboard: grades in stock with the lengths available ---------- */
+function gradeSummaryHtml(){
+  const g = {};
+  Object.keys(STATE.stock || {}).forEach(unitId => {
+    const m = STATE.stock[unitId];
+    Object.keys(m).forEach(id => {
+      const s = m[id], it = STATE.items[id];
+      if(!it || !(s.pieces > 0 || s.weight > 0.001)) return;
+      const key = String(it.grade || '').trim().toLowerCase();
+      const x = g[key] || (g[key] = {grade: it.grade, pieces: 0, weight: 0, lens: {}});
+      x.pieces += s.pieces; x.weight += s.weight;
+      const L = Number(it.length) || 0;
+      x.lens[L] = (x.lens[L] || 0) + s.pieces;
+    });
+  });
+  const list = Object.values(g).sort((a, b) => b.weight - a.weight);
+  if(!list.length) return '';
+  const rows = list.map(x => {
+    const lens = Object.keys(x.lens).map(Number).sort((a, b) => (a === 0) - (b === 0) || a - b);   // recorded lengths first, "no length" last
+    const chips = lens.map(L => '<span class="pill ' + (L ? 'pill-steel' : 'pill-amber') + '" style="text-transform:none;font-size:13px;padding:3px 10px;">' +
+      (L ? fmtLen(L) : 'No length recorded') + ' × ' + fmt(x.lens[L]) + '</span>').join(' ');
+    return '<div class="gradeRow" data-grade="' + esc(x.grade) + '">' +
+      '<div class="grade-head"><b>' + esc(x.grade) + '</b><span class="mono">' + fmt(x.weight, 1) + ' kg · ' + fmt(x.pieces) + ' pcs</span></div>' +
+      '<div class="grade-lens">' + chips + '</div></div>';
+  }).join('');
+  return '<div class="section-title">Grades in stock</div>' +
+    '<div class="section-sub">Lengths available for each grade. Tap a grade to see its sizes.</div>' +
+    '<div class="card" style="margin-bottom:14px;">' + rows + '</div>';
+}
+
+function wireDashboard(){
+  document.querySelectorAll('[data-grade]').forEach(el => el.addEventListener('click', () => {
+    stockQuery = el.dataset.grade; stockShapeFilter = 'All'; stockMakeFilter = 'All'; stockLenFilter = 'All';
+    TAB = 'stock'; render();
+  }));
+}
+
+/* ---------- Log: search across ALL entries (grade, size, length, make, unit, note, date, who) ---------- */
+let logQuery = '';
+let logFull = false;
+
+function txnHay(t){
+  const it = t.item || STATE.items[t.itemKey] || {};
+  const d = new Date(t.ts);
+  const kind = t.cut ? (t.cut.relength ? 'length set' : 'cut') : t.type;
+  const parts = [kind, t.type, it.shape, it.size, it.grade, it.make,
+    it.length ? it.length + ' mm length ' + it.length : '',
+    t.fromUnit ? unitName(t.fromUnit) : '', t.toUnit ? unitName(t.toUnit) : '',
+    t.note, t.user, fmtTime(t.ts), dayStamp(d), pad2(d.getDate()) + '/' + pad2(d.getMonth() + 1) + '/' + d.getFullYear(),
+    t.cut ? cutDescription(t.cut) : '', t.pieces + ' pcs', t.weight + ' kg'];
+  return parts.join(' ').toLowerCase();
+}
+
+function logListHtml(){
+  const rows = STATE.recent || [];
+  const terms = logQuery.toLowerCase().split(/\s+/).filter(Boolean);
+  const filtered = rows.filter(t => (historyFilter === 'All' || t.type === historyFilter) && (!terms.length || terms.every(w => txnHay(t).includes(w))));
+  const head = terms.length ? '<div class="section-sub" style="margin:0 0 8px;">' + filtered.length + ' matching entr' + (filtered.length === 1 ? 'y' : 'ies') + '</div>' : '';
+  return head + '<div class="card">' + (filtered.length ? filtered.map(t => txnRow(t, isAdmin())).join('') : '<div class="empty">No matching entries.</div>') + '</div>' +
+    ((!logFull && rows.length >= logLimit) ? '<button class="btn btn-ghost loadmore" id="logMore">Load older entries</button>' : '');
+}
+
+function logSubText(){
+  return logQuery.trim() ? 'Searching all entries' : 'Most recent ' + (STATE.recent || []).length + ' transactions';
+}
+
 function viewHistory(){
-  const rows = (STATE.recent||[]);
-  const filtered = rows.filter(t => historyFilter==='All' || t.type===historyFilter);
   return `
     <div class="section-title">Transaction Log</div>
-    <div class="section-sub">Most recent ${rows.length} transactions</div>
+    <div class="section-sub" id="logSub">${logSubText()}</div>
+    <div class="filter-row" style="margin-bottom:10px;"><div class="searchbar">${ICONS.search}<input id="logSearch" placeholder="Search grade, size (mm), length, make, unit, note, date…" value="${esc(logQuery)}"/></div></div>
     <div class="chiprow">
       ${['All','receive','issue','transfer'].map(f=>`<button class="chip ${historyFilter===f?'active':''}" data-hf="${f}" style="text-transform:capitalize;">${f}</button>`).join('')}
     </div>
-    <div class="card">${filtered.length ? filtered.map(t=>txnRow(t, isAdmin())).join('') : '<div class="empty">No transactions recorded.</div>'}</div>
-    ${rows.length >= logLimit ? '<button class="btn btn-ghost loadmore" id="logMore">Load older entries</button>' : ''}
+    <div id="logList">${logListHtml()}</div>
   `;
 }
+
+function refreshLogList(){
+  const el = document.getElementById('logList');
+  if(!el) return;
+  el.innerHTML = logListHtml();
+  const sub = document.getElementById('logSub'); if(sub) sub.textContent = logSubText();
+  wireLogList();
+}
+
+function wireLogList(){
+  document.querySelectorAll('[data-edit-txn]').forEach(btn => {
+    btn.addEventListener('click', () => openEditModal(btn.dataset.editTxn));
+  });
+  document.querySelectorAll('[data-del-txn]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const t = (STATE.recent || []).find(x => x.id === btn.dataset.delTxn);
+      if(!t) return showToast('That entry is no longer in the loaded log', 'red');
+      if(!confirm('Delete this entry? Its effect on stock will be reversed.')) return;
+      try{ await deleteTxn(t); showToast('Entry deleted'); }
+      catch(e){ showToast(friendlyErr(e), 'red'); }
+    });
+  });
+  document.getElementById('logMore')?.addEventListener('click', () => {
+    logLimit += 50; subscribeTxns(); showToast('Loading older entries…');
+  });
+}
+
+function wireHistory(){
+  document.getElementById('logSearch').addEventListener('input', e => {
+    logQuery = e.target.value;
+    const wantFull = !!logQuery.trim();
+    if(wantFull !== logFull){ logFull = wantFull; subscribeTxns(); }       // searching reads the whole log, not just the latest entries
+    refreshLogList();
+  });
+  document.querySelectorAll('[data-hf]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      historyFilter = btn.dataset.hf;
+      document.querySelectorAll('[data-hf]').forEach(b => b.classList.toggle('active', b === btn));
+      refreshLogList();
+    });
+  });
+  wireLogList();
+}
+
+/* ---------- Admin: correct a whole entry (type, units, item, quantities, date, note) ---------- */
+function openFullEditModal(t){
+  const it0 = t.item || STATE.items[t.itemKey] || {shape: 'Round', size: '', grade: '', make: '', length: 0};
+  const nums = parseSizeNums(it0.size);
+  let curA = nums[0] !== undefined ? String(nums[0]) : '', curB = nums[1] !== undefined ? String(nums[1]) : '';
+  const cleanNote = (t.note || '').replace(/\s*\[edited by [^\]]*\]\s*$/, '');
+  const units = STATE.units || [];
+  const unitOpts = sel => '<option value="">Select…</option>' + units.map(u => '<option value="' + esc(u.id) + '"' + (u.id === sel ? ' selected' : '') + '>' + esc(u.name) + '</option>').join('');
+  const grades = Array.from(new Set(Object.values(STATE.items || {}).map(i => i.grade).filter(Boolean)));
+  const makes = Array.from(new Set(Object.values(STATE.items || {}).map(i => i.make).filter(Boolean)));
+  const d0 = new Date(t.ts);
+  const localVal = d0.getFullYear() + '-' + pad2(d0.getMonth() + 1) + '-' + pad2(d0.getDate()) + 'T' + pad2(d0.getHours()) + ':' + pad2(d0.getMinutes());
+  document.getElementById('modalRoot').innerHTML = `
+    <div class="modal-overlay" id="modalOverlay">
+      <div class="modal-card">
+        <div class="modal-title">Correct this entry</div>
+        <div class="modal-sub">Change anything that was entered wrongly. Stock is recalculated automatically.</div>
+        <div class="field"><span class="field-label">Type</span>
+          <select id="eType">${['receive', 'issue', 'transfer'].map(x => '<option value="' + x + '"' + (x === t.type ? ' selected' : '') + '>' + labelForType(x) + '</option>').join('')}</select></div>
+        <div class="row">
+          <div class="field" id="eFromWrap"><span class="field-label">From unit</span><select id="eFrom">${unitOpts(t.fromUnit)}</select></div>
+          <div class="field" id="eToWrap"><span class="field-label">To unit</span><select id="eTo">${unitOpts(t.toUnit)}</select></div>
+        </div>
+        <div class="field"><span class="field-label">Shape</span>
+          <select id="eShape">${SHAPES.map(s => '<option' + (s === it0.shape ? ' selected' : '') + '>' + s + '</option>').join('')}</select></div>
+        <div id="eSizeWrap"></div>
+        <div class="row">
+          <div class="field"><span class="field-label">Grade</span><input id="eGrade" list="eGradeList" value="${esc(it0.grade)}"/>
+            <datalist id="eGradeList">${grades.map(g => '<option value="' + esc(g) + '">').join('')}</datalist></div>
+          <div class="field"><span class="field-label">Make (optional)</span><input id="eMake" list="eMakeList" value="${esc(it0.make || '')}"/>
+            <datalist id="eMakeList">${makes.map(m => '<option value="' + esc(m) + '">').join('')}</datalist></div>
+        </div>
+        <div class="row">
+          <div class="field"><span class="field-label">Length per piece, mm (optional)</span><input id="eLength" type="number" min="0" step="1" value="${it0.length || ''}"/></div>
+          <div class="field"><span class="field-label">Date and time</span><input id="eWhen" type="datetime-local" value="${localVal}"/></div>
+        </div>
+        <div class="row">
+          <div class="field"><span class="field-label">Pieces</span><input id="ePieces" type="number" min="0" value="${t.pieces}"/></div>
+          <div class="field"><span class="field-label">Weight (kg)</span><input id="eWeight" type="number" min="0" step="0.01" value="${t.weight}"/></div>
+        </div>
+        <div class="field"><span class="field-label">Note</span><input id="eNote" value="${esc(cleanNote)}"/></div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="mCancel">Cancel</button>
+          <button class="btn btn-amber" id="eSave">Save correction</button>
+        </div>
+      </div>
+    </div>`;
+  const $ = id => document.getElementById(id);
+  const syncUnits = () => {
+    const ty = $('eType').value;
+    $('eFromWrap').style.display = (ty === 'issue' || ty === 'transfer') ? '' : 'none';
+    $('eToWrap').style.display = (ty === 'receive' || ty === 'transfer') ? '' : 'none';
+  };
+  const renderSize = () => {
+    const shape = $('eShape').value, two = shape === 'Flat' || shape === 'Rectangle';
+    const label = shape === 'Round' ? 'Diameter (mm)' : shape === 'Square' ? 'Side (mm)' : shape === 'Hex' ? 'Size across flats (mm)' : 'Width (mm)';
+    $('eSizeWrap').innerHTML = two
+      ? '<div class="row"><div class="field"><span class="field-label">Width (mm)</span><input id="eSizeA" type="number" step="any" value="' + esc(curA) + '"/></div>' +
+        '<div class="field"><span class="field-label">Thickness (mm)</span><input id="eSizeB" type="number" step="any" value="' + esc(curB) + '"/></div></div>'
+      : '<div class="field"><span class="field-label">' + label + '</span><input id="eSizeA" type="number" step="any" value="' + esc(curA) + '"/></div>';
+    $('eSizeA').addEventListener('input', e => { curA = e.target.value; });
+    if($('eSizeB')) $('eSizeB').addEventListener('input', e => { curB = e.target.value; });
+  };
+  syncUnits(); renderSize();
+  $('eType').addEventListener('change', syncUnits);
+  $('eShape').addEventListener('change', renderSize);
+  $('mCancel').addEventListener('click', closeModal);
+  $('modalOverlay').addEventListener('click', e => { if(e.target.id === 'modalOverlay') closeModal(); });
+  $('eSave').addEventListener('click', async () => {
+    const type = $('eType').value;
+    const from = $('eFrom').value, to = $('eTo').value;
+    const shape = $('eShape').value, two = shape === 'Flat' || shape === 'Rectangle';
+    const nn = v => { const n = parseFloat(v); return isNaN(n) ? '' : String(n); };
+    const a = nn(curA), b = nn(curB);
+    const size = two ? ((a && b) ? a + ' x ' + b + ' mm' : '') : (a ? a + ' mm' : '');
+    const grade = $('eGrade').value.trim(), make = $('eMake').value.trim(), length = normLen($('eLength').value);
+    const pieces = Number($('ePieces').value) || 0, weight = round2($('eWeight').value);
+    if(!size) return showToast('Enter the size', 'red');
+    if(!grade) return showToast('Enter a grade', 'red');
+    if(pieces <= 0 && weight <= 0) return showToast('Enter pieces or weight', 'red');
+    if((type === 'receive' || type === 'transfer') && !to) return showToast('Choose the "To" unit', 'red');
+    if((type === 'issue' || type === 'transfer') && !from) return showToast('Choose the "From" unit', 'red');
+    if(type === 'transfer' && from === to) return showToast('Choose two different units', 'red');
+    const unchanged = shape === it0.shape && size === it0.size && grade === it0.grade && make === (it0.make || '') && length === (Number(it0.length) || 0);
+    const item = unchanged ? it0 : {shape, size, grade, make, length};
+    const itemId = unchanged ? t.itemKey : itemIdOf(shape, size, grade, make, length);
+    const whenVal = $('eWhen').value;
+    const ne = {type, fromUnit: type === 'receive' ? '' : from, toUnit: type === 'issue' ? '' : to, itemId, item, pieces, weight,
+                note: $('eNote').value.trim(), when: (whenVal && whenVal !== localVal) ? new Date(whenVal) : null};
+    const btn = $('eSave'); btn.disabled = true;
+    try{ await replaceTxn(t, ne); showToast('Entry corrected'); closeModal(); }
+    catch(e){ showToast(friendlyErr(e), 'red'); btn.disabled = false; }
+  });
+}
+
+/* ---------- Admin: give existing bars (entered before lengths were recorded) a length ---------- */
+function openSetLength(key){
+  const it = STATE.items[key];
+  if(!it) return;
+  const holders = (STATE.units || []).map(u => ({u, s: stockOf(u.id, key)})).filter(x => x.s.pieces > 0);
+  if(!holders.length){ showToast('No bars of this line in stock', 'red'); return; }
+  document.getElementById('modalRoot').innerHTML = `
+    <div class="modal-overlay" id="modalOverlay">
+      <div class="modal-card">
+        <div class="modal-title">Set length</div>
+        <div class="modal-sub">${esc(itemLabel(it))}</div>
+        <p class="imp-help">Tell the app how long these bars are. The pieces you choose move to a line with that length. Bars of different lengths can be set one after another.</p>
+        <div class="field"><span class="field-label">Unit</span>
+          <select id="slUnit">${holders.map(h => '<option value="' + esc(h.u.id) + '">' + esc(h.u.name) + ' — ' + fmt(h.s.pieces) + ' pcs, ' + fmt(h.s.weight, 1) + ' kg</option>').join('')}</select></div>
+        <div class="row">
+          <div class="field"><span class="field-label">Pieces with this length</span><input id="slPieces" type="number" min="1" step="1"/></div>
+          <div class="field"><span class="field-label">Length per piece, mm</span><input id="slLen" type="number" min="1" step="1" placeholder="e.g. 6000"/></div>
+        </div>
+        <div class="imp-warn" id="slPreview" style="background:var(--surface2);color:var(--text);">Enter the length.</div>
+        <div class="modal-actions">
+          <button class="btn btn-ghost" id="mCancel">Cancel</button>
+          <button class="btn btn-amber" id="slSave" disabled>Save length</button>
+        </div>
+      </div>
+    </div>`;
+  const $ = id => document.getElementById(id);
+  const cur = () => stockOf($('slUnit').value, key);
+  const plan = () => {
+    const c = cur(), n = Math.round(Number($('slPieces').value) || 0), len = normLen($('slLen').value);
+    if(n < 1 || n > c.pieces) return {ok: false, msg: 'Pieces must be between 1 and ' + fmt(c.pieces) + '.'};
+    if(!(len > 0)) return {ok: false, msg: 'Enter the length per piece in mm.'};
+    const w = n === c.pieces ? round2(c.weight) : round2(n * c.weight / c.pieces);
+    return {ok: true, n, len, w};
+  };
+  const show = () => {
+    const p = plan();
+    $('slPreview').textContent = p.ok ? p.n + ' piece(s), about ' + fmt(p.w, 2) + ' kg, will be listed as ' + fmtLen(p.len) + ' long.' : p.msg;
+    $('slSave').disabled = !p.ok;
+  };
+  const fillAll = () => { $('slPieces').value = cur().pieces; show(); };
+  fillAll();
+  $('slUnit').addEventListener('change', fillAll);
+  $('slPieces').addEventListener('input', show);
+  $('slLen').addEventListener('input', show);
+  $('mCancel').addEventListener('click', closeModal);
+  $('modalOverlay').addEventListener('click', e => { if(e.target.id === 'modalOverlay') closeModal(); });
+  $('slSave').addEventListener('click', () => {
+    const p = plan(); if(!p.ok) return showToast(p.msg, 'red');
+    const unitId = $('slUnit').value;
+    const leftItem = {shape: it.shape, size: it.size, grade: it.grade, make: it.make || '', length: p.len};
+    const leftId = itemIdOf(leftItem.shape, leftItem.size, leftItem.grade, leftItem.make, leftItem.length);
+    afterCommit(commitRelength({unitId, srcId: key, srcItem: it, leftId, leftItem, n: p.n, weight: p.w}), 'Length saved');
+    closeModal();
+  });
+}
+
+
 
 /* ---------- Admin ---------- */
 function viewAdmin(){
@@ -1293,7 +1629,8 @@ function viewAdmin(){
 
 /* ---------- wiring ---------- */
 function wireTab(){
-  if(TAB==='stock') wireStock();
+  if(TAB==='dashboard') wireDashboard();
+  else if(TAB==='stock') wireStock();
   else if(TAB==='transfer') wireTransfer();
   else if(TAB==='entry') wireEntry();
   else if(TAB==='history') wireHistory();
@@ -1302,6 +1639,7 @@ function wireTab(){
 
 function wireStock(){
   const refreshList = ()=>{ document.getElementById('stockList').innerHTML = stockCards(); };
+  document.getElementById('stockList').addEventListener('click', e=>{ const b = e.target.closest('[data-setlen]'); if(b) openSetLength(b.dataset.setlen); });
   document.getElementById('stockSearch').addEventListener('input', e=>{ stockQuery=e.target.value; refreshList(); });
   document.getElementById('stockShapeFilter').addEventListener('change', e=>{ stockShapeFilter=e.target.value; refreshList(); });
   document.getElementById('stockMakeFilter')?.addEventListener('change', e=>{ stockMakeFilter=e.target.value; refreshList(); });
@@ -1366,6 +1704,7 @@ function wireTransfer(){
 
 /* ---------- Cut pieces off longer bars: customer's pieces issued, sawing wastage written off, leftover stays in stock ---------- */
 function cutDescription(c){
+  if(c.relength) return ' · length set: ' + c.bars + ' pcs → ' + (c.leftItem ? fmtLen(c.leftItem.length) : '?');
   let d = ' · cut ';
   if(c.cuts && c.cuts.length) d += c.cuts.map(r => r.n + '×' + r.len).join(' + ') + ' mm' + (c.bars > 1 ? ' from ' + c.bars + ' bars' : '');
   else d += fmtLen(c.cutLength) + ' each';
@@ -1374,6 +1713,7 @@ function cutDescription(c){
   return d;
 }
 function cutDetails(c){
+  if(c.relength) return 'length set: ' + c.bars + ' pcs to ' + (c.leftItem ? c.leftItem.length : '') + ' mm';
   if(c.cuts && c.cuts.length)
     return c.cuts.map(r => r.n + ' x ' + r.len + ' mm').join(' + ') + (c.bars > 1 ? ' per bar, ' + c.bars + ' bars' : '') + (c.wasteMm ? '; wastage ' + c.wasteMm + ' mm per cut' : '');
   return c.cutLength + ' mm each';
@@ -1760,26 +2100,7 @@ function wireEntry(){
   }
 }
 
-function wireHistory(){
-  document.querySelectorAll('[data-hf]').forEach(btn=>{
-    btn.addEventListener('click', ()=>{ historyFilter = btn.dataset.hf; document.getElementById('tabContent').innerHTML = viewHistory(); wireHistory(); });
-  });
-  document.querySelectorAll('[data-edit-txn]').forEach(btn=>{
-    btn.addEventListener('click', ()=> openEditModal(btn.dataset.editTxn));
-  });
-  document.querySelectorAll('[data-del-txn]').forEach(btn=>{
-    btn.addEventListener('click', async ()=>{
-      const t = (STATE.recent||[]).find(x=>x.id===btn.dataset.delTxn);
-      if(!t) return showToast('That entry is no longer in the loaded log', 'red');
-      if(!confirm('Delete this entry? Its effect on stock will be reversed.')) return;
-      try{ await deleteTxn(t); showToast('Entry deleted'); }
-      catch(e){ showToast(friendlyErr(e), 'red'); }
-    });
-  });
-  document.getElementById('logMore')?.addEventListener('click', ()=>{
-    logLimit += 50; subscribeTxns(); showToast('Loading older entries…');
-  });
-}
+
 
 function labelForType(type){ return {receive:'Received', issue:'Issued', transfer:'Transferred'}[type] || type; }
 
@@ -1788,6 +2109,7 @@ function closeModal(){ document.getElementById('modalRoot').innerHTML = ''; }
 function openEditModal(txnId){
   const t = (STATE.recent||[]).find(x=>x.id===txnId);
   if(!t){ showToast('That entry is no longer in the loaded log', 'red'); return; }
+  if(!t.cut){ openFullEditModal(t); return; }
   const it = t.item || STATE.items[t.itemKey];
   const cleanNote = (t.note||'').replace(/\s*\[edited by [^\]]*\]\s*$/,'');
   document.getElementById('modalRoot').innerHTML = `
@@ -1795,7 +2117,7 @@ function openEditModal(txnId){
       <div class="modal-card">
         <div class="modal-title">Edit entry</div>
         <div class="modal-sub">${esc(itemLabel(it))} — ${esc(t.cut ? 'Cut' : labelForType(t.type))}</div>
-        ${t.cut ? '<p class="imp-help">This entry is a cut. To change its lengths or weights, delete it and enter the cut again. You can still change the note.</p>' : `<div class="row">
+        ${t.cut ? '<p class="imp-help">This entry is a cut or a length setting. To change its numbers, delete it and enter it again. You can still change the note.</p>' : `<div class="row">
           <div class="field"><span class="field-label">Pieces</span><input id="mPieces" type="number" min="0" value="${t.pieces}"/></div>
           <div class="field"><span class="field-label">Weight (kg)</span><input id="mWeight" type="number" min="0" step="0.1" value="${t.weight}"/></div>
         </div>`}
